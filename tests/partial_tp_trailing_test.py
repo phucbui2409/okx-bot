@@ -190,6 +190,41 @@ class TestPartialTPTrailingSkill(unittest.TestCase):
         self.assertEqual(client.get_last_price.call_count, 2)
         self.assertEqual(mock_notify.call_count, 1)
 
+    @patch("skills.partial_tp_trailing.notify")
+    def test_rounds_sl_and_sizes_with_tick_and_lot_filters(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.get_instrument_filters.return_value = {"tickSz": "0.1", "lotSz": "0.001"}
+        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]}
+        client.get_last_price.return_value = 51000.0
+        client.cancel_algo_order.return_value = {"code": "0", "data": [{"sCode": "0"}]}
+        client.place_market_sell.return_value = {"code": "0", "data": [{"ordId": "m1", "sCode": "0"}]}
+        client.place_trailing_stop.return_value = {"code": "0", "data": [{"algoId": "tr1", "sCode": "0"}]}
+
+        # entry=50000.37, sl -1% = 49500.3663 -> tickSz 0.1 => 49500.3
+        # size=0.0259 -> lotSz 0.001 => total=0.025, partial 50% = 0.0125 => 0.012, remain = 0.013
+        cfg = _make_cfg(entry_price=50000.37, size_base=0.0259, partial_pct=50.0, callback_pct=0.8)
+        result = PartialTPTrailingSkill(client, cfg).run()
+
+        self.assertEqual(result, "partial_tp_and_trailing")
+        client.place_stop_loss.assert_called_once_with("BTC-USDT", "0.025", "49500.3")
+        client.place_market_sell.assert_called_once_with("BTC-USDT", "0.012")
+        client.place_trailing_stop.assert_called_once_with("BTC-USDT", "0.013", "0.008")
+        self.assertEqual(mock_notify.call_count, 2)
+
+    @patch("skills.partial_tp_trailing.notify")
+    def test_ignores_invalid_prices_and_checks_algo_state_every_10_ticks(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]}
+        # Tick 1: NaN, Tick 2: <= 0, Ticks 3..10: giá > sl_price nhưng tick 10 kiểm tra định kỳ thấy SL bị hủy
+        client.get_last_price.side_effect = [float("nan"), -10.0] + [50100.0] * 8
+        client.get_algo_order_state.return_value = "canceled"
+
+        result = PartialTPTrailingSkill(client, _make_cfg()).run()
+
+        self.assertEqual(result, "sl_filled")
+        client.get_algo_order_state.assert_called_once_with("sl1")
+        self.assertEqual(mock_notify.call_count, 2)
+
     def test_rejects_invalid_config(self) -> None:
         client = MagicMock()
         bad_cases = [
@@ -199,6 +234,7 @@ class TestPartialTPTrailingSkill(unittest.TestCase):
             {"sl_pct": 100.0},
             {"trigger_pct": 0.0},
             {"callback_pct": 0.0},
+            {"callback_pct": 0.001},
             {"callback_pct": 100.0},
             {"partial_pct": 0.0},
             {"partial_pct": 100.0},

@@ -135,6 +135,84 @@ class TestOKXClient(unittest.TestCase):
                 check_item_code=True,
             )
 
+    def test_ensure_ok_compares_scode_as_string(self) -> None:
+        ok_data = OKXClient._ensure_ok(
+            {"code": "0", "data": [{"sCode": 0, "ordId": "1"}]},
+            "place_stop_loss",
+            check_item_code=True,
+        )
+        self.assertEqual(ok_data["data"][0]["ordId"], "1")
+        with self.assertRaises(RuntimeError):
+            OKXClient._ensure_ok(
+                {"code": "0", "data": [{"sCode": 51006, "sMsg": "Order price invalid"}]},
+                "place_stop_loss",
+                check_item_code=True,
+            )
+
+    def test_get_order_sends_signed_request_and_returns_item(self) -> None:
+        client = OKXClient("k", "secret", "p", demo=True)
+        try:
+            captured: dict = {}
+
+            def fake_get(path: str, headers: dict[str, str]) -> httpx.Response:
+                captured["path"] = path
+                captured["headers"] = headers
+                req = httpx.Request("GET", f"https://www.okx.com{path}", headers=headers)
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={
+                        "code": "0",
+                        "data": [
+                            {
+                                "ordId": "b1",
+                                "state": "filled",
+                                "avgPx": "50123.4",
+                                "accFillSz": "0.005985",
+                                "fee": "-0.00000598",
+                                "feeCcy": "BTC",
+                            }
+                        ],
+                    },
+                )
+
+            client._client.get = MagicMock(side_effect=fake_get)
+            order = client.get_order("BTC-USDT", "b1")
+            self.assertEqual(captured["path"], "/api/v5/trade/order?instId=BTC-USDT&ordId=b1")
+            self.assertEqual(order["avgPx"], "50123.4")
+            self.assertEqual(order["accFillSz"], "0.005985")
+            ts = captured["headers"]["OK-ACCESS-TIMESTAMP"]
+            expected_sign = client._sign(ts, "GET", captured["path"])
+            self.assertEqual(captured["headers"]["OK-ACCESS-SIGN"], expected_sign)
+        finally:
+            client.close()
+
+    def test_get_instrument_filters_fetches_and_caches(self) -> None:
+        client = OKXClient("k", "secret", "p", demo=True)
+        try:
+            def fake_get(path: str, headers: dict[str, str]) -> httpx.Response:
+                req = httpx.Request("GET", f"https://www.okx.com{path}", headers=headers)
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={"code": "0", "data": [{"instId": "BTC-USDT", "tickSz": "0.1", "lotSz": "0.00001"}]},
+                )
+
+            mock_get = MagicMock(side_effect=fake_get)
+            client._client.get = mock_get
+
+            f1 = client.get_instrument_filters("BTC-USDT")
+            f2 = client.get_instrument_filters("BTC-USDT")
+
+            self.assertEqual(f1, {"tickSz": "0.1", "lotSz": "0.00001"})
+            self.assertEqual(f2, f1)
+            mock_get.assert_called_once_with(
+                "/api/v5/public/instruments?instType=SPOT&instId=BTC-USDT",
+                headers={"x-simulated-trading": "1"},
+            )
+        finally:
+            client.close()
+
     def test_handle_response_falls_back_to_http_status_error_for_non_json(self) -> None:
         req = httpx.Request("POST", "https://www.okx.com/api/v5/trade/order-algo")
         resp = httpx.Response(502, request=req, text="Bad Gateway")

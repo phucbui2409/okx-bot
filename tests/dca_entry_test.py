@@ -111,6 +111,73 @@ class TestDCAEntrySkill(unittest.TestCase):
         self.assertEqual([f[0] for f in res.fills], [50100.0, 49050.0])
 
     @patch("skills.dca_entry.notify")
+    def test_uses_actual_fill_and_deducts_base_fee_from_get_order(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.get_last_price.side_effect = [50000.0, 49500.0]
+        client.place_market_buy.side_effect = [
+            {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]},
+            {"code": "0", "data": [{"ordId": "b2", "sCode": "0"}]},
+        ]
+        # Nhịp 1: fee tính bằng base coin (BTC) -> trừ abs(fee) khỏi accFillSz
+        # Nhịp 2: fee tính bằng USDT -> không trừ khỏi accFillSz
+        client.get_order.side_effect = [
+            {"ordId": "b1", "state": "filled", "avgPx": "50010", "accFillSz": "0.01", "fee": "-0.00001", "feeCcy": "BTC"},
+            {"ordId": "b2", "state": "filled", "avgPx": "49500", "accFillSz": "0.0101", "fee": "-0.5", "feeCcy": "USDT"},
+        ]
+
+        cfg = _make_cfg(dca_total_usdt=1000.0, dca_ratios="50,50", dca_drop_pct=1.0)
+        res = DCAEntrySkill(client, cfg).run()
+
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(res.filled_orders, 2)
+        self.assertEqual([f[0] for f in res.fills], [50010.0, 49500.0])
+        expected_base = Decimal("0.00999") + Decimal("0.0101")
+        expected_avg = float((Decimal("1000") / expected_base).quantize(Decimal("0.00000001")))
+        self.assertEqual(res.total_base_size, float(expected_base))
+        self.assertEqual(res.avg_entry_price, expected_avg)
+        self.assertEqual(
+            client.get_order.call_args_list,
+            [call("BTC-USDT", "b1"), call("BTC-USDT", "b2")],
+        )
+        self.assertEqual(mock_notify.call_count, 2)
+
+    @patch("skills.dca_entry.notify")
+    def test_falls_back_when_get_order_fails(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.get_last_price.side_effect = [50000.0]
+        client.place_market_buy.return_value = {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]}
+        client.get_order.side_effect = RuntimeError("temporary network glitch")
+
+        cfg = _make_cfg(dca_total_usdt=500.0, dca_ratios="100", dca_drop_pct=1.0)
+        res = DCAEntrySkill(client, cfg).run()
+
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(res.total_base_size, 0.01)
+        self.assertEqual(res.avg_entry_price, 50000.0)
+        self.assertEqual(mock_notify.call_count, 1)
+
+    @patch("skills.dca_entry.notify")
+    def test_early_handoff_when_price_reaches_trigger_pct(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        # Nhịp 1 mua 500 USDT @ 50000 -> avg_price=50000, trigger +1.5% = 50750
+        # Tick 2 giá 50600 chưa chạm -> Tick 3 giá 50750 kích hoạt bàn giao sớm (mới mua 1/2 nhịp)
+        client.get_last_price.side_effect = [50000.0, 50600.0, 50750.0]
+        client.place_market_buy.return_value = {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]}
+
+        cfg = _make_cfg(dca_total_usdt=1000.0, dca_ratios="50,50", dca_drop_pct=0.8, trigger_pct=1.5)
+        res = DCAEntrySkill(client, cfg).run()
+
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(res.filled_orders, 1)
+        self.assertEqual(res.total_orders, 2)
+        self.assertEqual(res.total_quote_spent, 500.0)
+        self.assertEqual(res.total_base_size, 0.01)
+        self.assertEqual(res.avg_entry_price, 50000.0)
+        client.place_market_buy.assert_called_once_with("BTC-USDT", "500")
+        self.assertEqual(mock_notify.call_count, 2)
+        self.assertIn("bàn giao ngay", mock_notify.call_args_list[-1].args[1])
+
+    @patch("skills.dca_entry.notify")
     def test_stop_event_before_first_buy(self, mock_notify: MagicMock) -> None:
         client = MagicMock()
         ev = threading.Event()
@@ -270,6 +337,9 @@ class TestDCAEntrySkill(unittest.TestCase):
             {"dca_drop_pct": -1.0},
             {"dca_ratios": ""},
             {"dca_ratios": "40,40"},
+            {"trigger_pct": -0.5},
+            {"trigger_pct": float("nan")},
+            {"trigger_pct": float("inf")},
             {"poll_interval_sec": -0.5},
         ]
         for bad in bad_cases:
