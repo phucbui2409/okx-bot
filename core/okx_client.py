@@ -32,6 +32,7 @@ class OKXClient:
         self.passphrase = passphrase.strip()
         self.demo = demo
         self._client = httpx.Client(base_url=self.BASE_URL, timeout=5.0)
+        self._instrument_filters_cache: dict[str, dict[str, str]] = {}
 
     def close(self) -> None:
         self._client.close()
@@ -69,7 +70,7 @@ class OKXClient:
         items = data.get("data")
         if not items:
             raise RuntimeError(f"OKX {action} returned empty data: {data}")
-        if check_item_code and items[0].get("sCode", "0") != "0":
+        if check_item_code and str(items[0].get("sCode", "0")) != "0":
             raise RuntimeError(f"OKX {action} rejected: {items[0].get('sMsg')} (sCode={items[0].get('sCode')})")
         return data
 
@@ -106,6 +107,28 @@ class OKXClient:
         resp = self._client.get(path, headers=headers)
         data = self._handle_response(resp, "get_last_price")
         return float(data["data"][0]["last"])
+
+    def get_instrument_filters(self, inst_id: str) -> dict[str, str]:
+        cached = self._instrument_filters_cache.get(inst_id)
+        if cached is not None:
+            return cached
+        path = f"/api/v5/public/instruments?instType=SPOT&instId={inst_id}"
+        headers = {"x-simulated-trading": "1"} if self.demo else {}
+        resp = self._client.get(path, headers=headers)
+        data = self._handle_response(resp, "get_instrument_filters")
+        item = data["data"][0]
+        filters = {
+            "tickSz": str(item.get("tickSz", "")),
+            "lotSz": str(item.get("lotSz", "")),
+        }
+        self._instrument_filters_cache[inst_id] = filters
+        return filters
+
+    def get_order(self, inst_id: str, ord_id: str) -> dict[str, Any]:
+        path = f"/api/v5/trade/order?instId={inst_id}&ordId={ord_id}"
+        resp = self._client.get(path, headers=self._headers("GET", path))
+        data = self._handle_response(resp, "get_order")
+        return data["data"][0]
 
     def get_algo_order_state(self, algo_id: str) -> str:
         path = f"/api/v5/trade/order-algo?algoId={algo_id}"

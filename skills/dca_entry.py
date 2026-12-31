@@ -1,7 +1,6 @@
 import logging
 import math
 import threading
-import time
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_DOWN
 from typing import Any
@@ -9,37 +8,20 @@ from typing import Any
 from core.config import DEFAULT_DCA_RATIOS, Config
 from core.notifier import notify
 from core.okx_client import OKXClient
+from skills.common import _calc_price, _fmt_num, _wait, parse_decimal
 
 log = logging.getLogger(__name__)
 
 
-def _fmt_num(value: float | Decimal, max_decimals: int = 8) -> str:
-    d = Decimal(f"{value:.{max_decimals}f}").normalize()
-    s = format(d, "f")
-    return s if s != "-0" else "0"
-
-
-def _calc_price(base_price: float, pct: float) -> float:
-    return float(Decimal(str(base_price)) * (Decimal(1) + Decimal(str(pct)) / Decimal(100)))
-
-
-def _wait(stop_event: threading.Event | None, seconds: float) -> None:
-    if stop_event:
-        stop_event.wait(seconds)
-    else:
-        time.sleep(seconds)
-
-
 def _extract_fill_price(item: dict[str, Any], fallback_price: float) -> float:
-    raw = item.get("avgPx")
-    if raw not in (None, ""):
-        try:
-            px = float(raw)
-            if math.isfinite(px) and px > 0:
-                return px
-        except (TypeError, ValueError):
-            pass
+    px = parse_decimal(item.get("avgPx"))
+    if px is not None and px > 0:
+        return float(px)
     return fallback_price
+
+
+def _calc_avg_price(total_quote_spent: Decimal, total_base_size: Decimal) -> float:
+    return float((total_quote_spent / total_base_size).quantize(Decimal("0.00000001")))
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,7 +36,7 @@ class DCAResult:
 
 
 def parse_dca_ratios(raw: str) -> list[float]:
-    """Parse '30,30,40' into a validated list of positive percentages summing to 100."""
+    """Parse '50,50' into a validated list of positive percentages summing to 100."""
     text = raw.strip()
     if not text:
         raise ValueError(f"DCA_RATIOS không được để trống (vd: {DEFAULT_DCA_RATIOS})")
@@ -88,7 +70,7 @@ def _build_result(
     fills: list[tuple[float, float, float]],
 ) -> DCAResult:
     if filled_orders > 0 and total_base_size > 0:
-        avg_price = float((total_quote_spent / total_base_size).quantize(Decimal("0.00000001")))
+        avg_price = _calc_avg_price(total_quote_spent, total_base_size)
         base_quantized = float(total_base_size.quantize(Decimal("0.00000001"), rounding=ROUND_DOWN))
         quote_quantized = float(total_quote_spent.quantize(Decimal("0.00000001")))
     else:
@@ -115,15 +97,17 @@ class DCAEntrySkill:
         self.client = client
         self.cfg = cfg
 
-    def _validate(self) -> list[Decimal]:
+    def validate(self) -> list[Decimal]:
         cfg = self.cfg
-        numeric_fields = (cfg.dca_total_usdt, cfg.dca_drop_pct, cfg.poll_interval_sec)
+        numeric_fields = (cfg.dca_total_usdt, cfg.dca_drop_pct, cfg.trigger_pct, cfg.poll_interval_sec)
         if not all(math.isfinite(v) for v in numeric_fields):
             raise ValueError("Các tham số số DCA phải là giá trị hữu hạn hợp lệ")
         if cfg.dca_total_usdt <= 0:
             raise ValueError("DCA_TOTAL_USDT phải > 0")
         if not (0 < cfg.dca_drop_pct < 100):
             raise ValueError("DCA_DROP_PCT phải nằm trong khoảng (0, 100)")
+        if cfg.trigger_pct < 0:
+            raise ValueError("TRIGGER_PCT phải >= 0")
         if cfg.poll_interval_sec < 0:
             raise ValueError("POLL_INTERVAL_SEC phải >= 0")
 
@@ -142,6 +126,58 @@ class DCAEntrySkill:
             quote_amounts.append(amt)
         return quote_amounts
 
+    def _validate(self) -> list[Decimal]:
+        return self.validate()
+
+    def _unwrap_order(self, raw_order: Any) -> dict[str, Any] | None:
+        if not isinstance(raw_order, dict):
+            return None
+        data = raw_order.get("data")
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return data[0]
+        return raw_order
+
+    def _resolve_fill(
+        self,
+        ord_id: str,
+        buy_item: dict[str, Any],
+        quote_amt: Decimal,
+        fallback_price: float,
+        stop_event: threading.Event | None,
+    ) -> tuple[float, Decimal]:
+        order_info: dict[str, Any] | None = None
+        if ord_id:
+            try:
+                order_info = self._unwrap_order(self.client.get_order(self.cfg.symbol, ord_id))
+                if (
+                    order_info is not None
+                    and str(order_info.get("state", "")) == "live"
+                    and parse_decimal(order_info.get("accFillSz")) in (None, Decimal(0))
+                ):
+                    _wait(stop_event, min(0.2, self.cfg.poll_interval_sec))
+                    order_info = self._unwrap_order(self.client.get_order(self.cfg.symbol, ord_id))
+            except Exception as exc:
+                log.warning("Lấy chi tiết fill lệnh %s lỗi tạm thời (dùng fallback): %s", ord_id, exc)
+
+        fill_price = _extract_fill_price(order_info, 0.0) if order_info else 0.0
+        if fill_price <= 0:
+            fill_price = _extract_fill_price(buy_item, fallback_price)
+
+        acc_fill = parse_decimal(order_info.get("accFillSz")) if order_info else None
+        if acc_fill is not None and acc_fill > 0:
+            base_ccy = self.cfg.symbol.split("-", 1)[0].strip().upper()
+            fee_ccy = str(order_info.get("feeCcy", "")).strip().upper() if order_info else ""
+            fee_dec = parse_decimal(order_info.get("fee")) if order_info else None
+            if fee_ccy == base_ccy and fee_dec is not None:
+                net_fill = acc_fill - abs(fee_dec)
+                if net_fill > 0:
+                    acc_fill = net_fill
+            base_bought = acc_fill
+        else:
+            base_bought = quote_amt / Decimal(str(fill_price))
+
+        return fill_price, base_bought
+
     def _finish_stopped(
         self,
         filled_orders: int,
@@ -157,7 +193,7 @@ class DCAEntrySkill:
                 f"🛑 [{cfg.symbol}] Đã dừng DCA giữa chừng!\n"
                 f"Đã mua: {filled_orders}/{total_orders} nhịp | "
                 f"Tổng chi: {_fmt_num(res.total_quote_spent)} USDT | "
-                f"Tổng coin ước tính: {_fmt_num(res.total_base_size)} | "
+                f"Tổng coin: {_fmt_num(res.total_base_size)} | "
                 f"Giá TB: {_fmt_num(res.avg_entry_price)}"
             )
         else:
@@ -171,7 +207,7 @@ class DCAEntrySkill:
         max_ticks: int | None = None,
         stop_event: threading.Event | None = None,
     ) -> DCAResult:
-        quote_amounts = self._validate()
+        quote_amounts = self.validate()
         cfg = self.cfg
         total_orders = len(quote_amounts)
 
@@ -212,8 +248,8 @@ class DCAEntrySkill:
                     continue
 
                 if filled_orders > 0 and cfg.trigger_pct > 0:
-                    avg_now = float(total_quote_spent / total_base_size)
-                    early_trigger_price = _calc_price(avg_now, cfg.trigger_pct)
+                    avg_price = _calc_avg_price(total_quote_spent, total_base_size)
+                    early_trigger_price = _calc_price(avg_price, cfg.trigger_pct)
                     if last_price >= early_trigger_price:
                         res = _build_result(
                             "completed",
@@ -229,7 +265,7 @@ class DCAEntrySkill:
                             f"khi mới mua {filled_orders}/{total_orders} nhịp! "
                             f"Dừng gom DCA sớm & bàn giao ngay sang {cfg.active_skill}.\n"
                             f"Tổng chi: {_fmt_num(res.total_quote_spent)} USDT | "
-                            f"Coin ước tính: {_fmt_num(res.total_base_size)} | "
+                            f"Tổng coin: {_fmt_num(res.total_base_size)} | "
                             f"Giá TB: {_fmt_num(res.avg_entry_price)}"
                         )
                         log.info(msg)
@@ -262,7 +298,7 @@ class DCAEntrySkill:
                             alert += (
                                 f"\nĐã mua trước đó: {filled_orders}/{total_orders} nhịp | "
                                 f"Tổng chi: {_fmt_num(res.total_quote_spent)} USDT | "
-                                f"Tổng coin ước tính: {_fmt_num(res.total_base_size)} | "
+                                f"Tổng coin: {_fmt_num(res.total_base_size)} | "
                                 f"Giá TB: {_fmt_num(res.avg_entry_price)}"
                             )
                         log.error(alert)
@@ -271,21 +307,22 @@ class DCAEntrySkill:
 
                     item = buy_resp["data"][0]
                     ord_id = str(item.get("ordId", ""))
-                    fill_price = _extract_fill_price(item, last_price)
-                    base_bought = quote_amt / Decimal(str(fill_price))
+                    fill_price, base_bought = self._resolve_fill(
+                        ord_id, item, quote_amt, last_price, stop_event
+                    )
 
                     filled_orders += 1
                     total_quote_spent += quote_amt
                     total_base_size += base_bought
                     fills.append((fill_price, float(quote_amt), float(base_bought)))
 
-                    avg_now = total_quote_spent / total_base_size
+                    avg_now = _calc_avg_price(total_quote_spent, total_base_size)
                     if filled_orders < total_orders:
                         next_target_price = _calc_price(fill_price, -cfg.dca_drop_pct)
                         msg = (
                             f"🛒 [{cfg.symbol}] Đã mua DCA nhịp {filled_orders}/{total_orders}!\n"
                             f"Chi: {quote_str} USDT | Giá khớp ~{_fmt_num(fill_price)} | "
-                            f"Coin ước tính: +{_fmt_num(base_bought)} (tổng {_fmt_num(total_base_size)})\n"
+                            f"Coin: +{_fmt_num(base_bought)} (tổng {_fmt_num(total_base_size)})\n"
                             f"Giá TB hiện tại: {_fmt_num(avg_now)} | "
                             f"Nhịp tiếp theo khi giá <= {_fmt_num(next_target_price)} (-{_fmt_num(cfg.dca_drop_pct)}%) | "
                             f"ordId: {ord_id}"
@@ -296,7 +333,7 @@ class DCAEntrySkill:
                             f"✅ [{cfg.symbol}] Hoàn tất DCA {filled_orders}/{total_orders} nhịp!\n"
                             f"Nhịp cuối: {quote_str} USDT tại ~{_fmt_num(fill_price)} | ordId: {ord_id}\n"
                             f"Tổng chi: {_fmt_num(total_quote_spent)} USDT | "
-                            f"Tổng coin ước tính: {_fmt_num(total_base_size)} | "
+                            f"Tổng coin: {_fmt_num(total_base_size)} | "
                             f"Giá mua TB: {_fmt_num(avg_now)}"
                         )
                     log.info(

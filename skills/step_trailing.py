@@ -1,34 +1,24 @@
 import logging
 import math
 import threading
-import time
 from dataclasses import dataclass
 from decimal import Decimal
 
-from core.config import Config
+from core.config import DEFAULT_SL_STEPS, Config
 from core.notifier import notify
 from core.okx_client import OKXClient
+from skills.common import (
+    ALGO_STATE_CHECK_INTERVAL,
+    _calc_price,
+    _fmt_num,
+    _wait,
+    cancel_and_notify_on_stop,
+    fetch_instrument_filters,
+    round_to_step,
+    step_decimals,
+)
 
 log = logging.getLogger(__name__)
-
-DEFAULT_SL_STEPS = "1.0:0.2,2.0:1.0,4.0:2.5"
-
-
-def _fmt_num(value: float, max_decimals: int = 8) -> str:
-    d = Decimal(f"{value:.{max_decimals}f}").normalize()
-    s = format(d, "f")
-    return s if s != "-0" else "0"
-
-
-def _calc_price(entry_price: float, pct: float) -> float:
-    return float(Decimal(str(entry_price)) * (Decimal(1) + Decimal(str(pct)) / Decimal(100)))
-
-
-def _wait(stop_event: threading.Event | None, seconds: float) -> None:
-    if stop_event:
-        stop_event.wait(seconds)
-    else:
-        time.sleep(seconds)
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,7 +79,7 @@ class StepTrailingSkill:
         self.client = client
         self.cfg = cfg
 
-    def _validate(self) -> list[SLStep]:
+    def validate(self) -> list[SLStep]:
         cfg = self.cfg
         numeric_fields = (
             cfg.entry_price,
@@ -116,38 +106,53 @@ class StepTrailingSkill:
 
         if cfg.trigger_pct < 0:
             raise ValueError("TRIGGER_PCT phải >= 0")
-        if cfg.trigger_pct > 0 and not (0 < cfg.callback_pct < 100):
-            raise ValueError("CALLBACK_PCT phải nằm trong khoảng (0, 100)")
+        if cfg.trigger_pct > 0:
+            if not (0 < cfg.callback_pct < 100):
+                raise ValueError("CALLBACK_PCT phải nằm trong khoảng (0, 100)")
+            if _fmt_num(cfg.callback_pct / 100.0, max_decimals=4) == "0":
+                raise ValueError("CALLBACK_PCT quá nhỏ (callbackRatio sau quy đổi = 0, tối thiểu >= 0.01%)")
         return steps
 
-    def _cancel_and_notify_on_stop(self, algo_id: str) -> None:
-        cfg = self.cfg
-        try:
-            self.client.cancel_algo_order(cfg.symbol, algo_id)
-            msg = f"🛑 [{cfg.symbol}] Đã dừng bot & tự động hủy lệnh SL (algoId={algo_id})."
-            log.info(msg)
-        except Exception as exc:
-            msg = f"⚠️ [{cfg.symbol}] Đã dừng bot nhưng hủy SL (algoId={algo_id}) lỗi: {exc}"
-            log.warning(msg)
-        notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
+    def _validate(self) -> list[SLStep]:
+        return self.validate()
 
     def run(
         self,
         max_ticks: int | None = None,
         stop_event: threading.Event | None = None,
     ) -> str:
-        steps = self._validate()
+        steps = self.validate()
         cfg = self.cfg
-        current_sl_price = _calc_price(cfg.entry_price, -cfg.sl_pct)
-        current_sl_str = _fmt_num(current_sl_price)
+
+        tick_sz, lot_sz = fetch_instrument_filters(self.client, cfg.symbol, logger=log)
+        px_decimals = step_decimals(tick_sz)
+        sz_decimals = step_decimals(lot_sz)
+
+        size_dec = round_to_step(Decimal(str(cfg.size_base)), lot_sz)
+        if size_dec <= 0:
+            raise ValueError("SIZE_BASE sau khi làm tròn theo lotSz phải > 0")
+        sz = _fmt_num(size_dec, max_decimals=sz_decimals)
+
+        current_sl_dec = round_to_step(_calc_price(cfg.entry_price, -cfg.sl_pct), tick_sz)
+        if current_sl_dec <= 0:
+            raise ValueError("Giá SL sau khi làm tròn theo tickSz phải > 0")
+        current_sl_price = float(current_sl_dec)
+        current_sl_str = _fmt_num(current_sl_dec, max_decimals=px_decimals)
+
         trigger_price = _calc_price(cfg.entry_price, cfg.trigger_pct) if cfg.trigger_pct > 0 else None
-        step_targets = [
-            (step, _calc_price(cfg.entry_price, step.gain_pct), _calc_price(cfg.entry_price, step.sl_pct))
-            for step in steps
-        ]
+        step_targets: list[tuple[SLStep, float, float, str]] = []
+        for step in steps:
+            step_sl_dec = round_to_step(_calc_price(cfg.entry_price, step.sl_pct), tick_sz)
+            step_targets.append(
+                (
+                    step,
+                    _calc_price(cfg.entry_price, step.gain_pct),
+                    float(step_sl_dec),
+                    _fmt_num(step_sl_dec, max_decimals=px_decimals),
+                )
+            )
         current_step_idx = -1
 
-        sz = _fmt_num(cfg.size_base)
         callback_ratio = _fmt_num(cfg.callback_pct / 100.0, max_decimals=4) if trigger_price is not None else ""
 
         log.info(
@@ -175,7 +180,7 @@ class StepTrailingSkill:
         try:
             while max_ticks is None or ticks < max_ticks:
                 if stop_event and stop_event.is_set():
-                    self._cancel_and_notify_on_stop(algo_id)
+                    cancel_and_notify_on_stop(self.client, cfg, algo_id, notify_fn=notify, logger=log)
                     return "stopped"
 
                 ticks += 1
@@ -186,7 +191,12 @@ class StepTrailingSkill:
                     _wait(stop_event, cfg.poll_interval_sec)
                     continue
 
-                if last_price <= current_sl_price:
+                if not math.isfinite(last_price) or last_price <= 0:
+                    log.warning("Giá nhận về không hợp lệ (%s), sẽ thử lại", last_price)
+                    _wait(stop_event, cfg.poll_interval_sec)
+                    continue
+
+                if last_price <= current_sl_price or ticks % ALGO_STATE_CHECK_INTERVAL == 0:
                     try:
                         state = self.client.get_algo_order_state(algo_id)
                     except Exception as exc:
@@ -235,7 +245,7 @@ class StepTrailingSkill:
 
                     msg = (
                         f"🔔 [{cfg.symbol}] Đã hủy SL & đặt Trailing Stop bán!\n"
-                        f"Giá kích hoạt: {_fmt_num(last_price)} | SL: {sz} | Callback: {_fmt_num(cfg.callback_pct)}%"
+                        f"Giá kích hoạt: {_fmt_num(last_price)} | Số lượng: {sz} | Callback: {_fmt_num(cfg.callback_pct)}%"
                     )
                     log.info("Trailing Stop placed | callbackRatio=%s", callback_ratio)
                     notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
@@ -249,8 +259,11 @@ class StepTrailingSkill:
                         break
 
                 if target_idx > current_step_idx:
-                    step, _, new_sl_price = step_targets[target_idx]
-                    new_sl_str = _fmt_num(new_sl_price)
+                    step, _, new_sl_price, new_sl_str = step_targets[target_idx]
+                    if new_sl_price <= current_sl_price:
+                        current_step_idx = target_idx
+                        _wait(stop_event, cfg.poll_interval_sec)
+                        continue
                     log.info(
                         "Step %d/%d hit! last=%s (+%s%%) -> moving SL %s -> %s",
                         target_idx + 1,
@@ -310,7 +323,7 @@ class StepTrailingSkill:
 
                 _wait(stop_event, cfg.poll_interval_sec)
         except KeyboardInterrupt:
-            self._cancel_and_notify_on_stop(algo_id)
+            cancel_and_notify_on_stop(self.client, cfg, algo_id, notify_fn=notify, logger=log)
             return "stopped"
 
         return "max_ticks_reached"

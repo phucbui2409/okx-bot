@@ -1,31 +1,23 @@
 import logging
 import math
 import threading
-import time
 from decimal import Decimal
 
 from core.config import Config
 from core.notifier import notify
 from core.okx_client import OKXClient
+from skills.common import (
+    ALGO_STATE_CHECK_INTERVAL,
+    _calc_price,
+    _fmt_num,
+    _wait,
+    cancel_and_notify_on_stop,
+    fetch_instrument_filters,
+    round_to_step,
+    step_decimals,
+)
 
 log = logging.getLogger(__name__)
-
-
-def _fmt_num(value: float | Decimal, max_decimals: int = 8) -> str:
-    d = Decimal(f"{value:.{max_decimals}f}").normalize()
-    s = format(d, "f")
-    return s if s != "-0" else "0"
-
-
-def _calc_price(entry_price: float, pct: float) -> float:
-    return float(Decimal(str(entry_price)) * (Decimal(1) + Decimal(str(pct)) / Decimal(100)))
-
-
-def _wait(stop_event: threading.Event | None, seconds: float) -> None:
-    if stop_event:
-        stop_event.wait(seconds)
-    else:
-        time.sleep(seconds)
 
 
 class PartialTPTrailingSkill:
@@ -37,7 +29,7 @@ class PartialTPTrailingSkill:
         self.client = client
         self.cfg = cfg
 
-    def _validate(self) -> tuple[Decimal, Decimal, Decimal]:
+    def validate(self) -> tuple[Decimal, Decimal, Decimal]:
         cfg = self.cfg
         numeric_fields = (
             cfg.entry_price,
@@ -58,6 +50,8 @@ class PartialTPTrailingSkill:
             raise ValueError("TRIGGER_PCT phải > 0")
         if not (0 < cfg.callback_pct < 100):
             raise ValueError("CALLBACK_PCT phải nằm trong khoảng (0, 100)")
+        if _fmt_num(cfg.callback_pct / 100.0, max_decimals=4) == "0":
+            raise ValueError("CALLBACK_PCT quá nhỏ (callbackRatio sau quy đổi = 0, tối thiểu >= 0.01%)")
         if not (0 < cfg.partial_pct < 100):
             raise ValueError("PARTIAL_PCT phải nằm trong khoảng (0, 100)")
         if cfg.poll_interval_sec < 0:
@@ -70,16 +64,8 @@ class PartialTPTrailingSkill:
             raise ValueError("Số lượng chia chốt lời và phần còn lại đều phải > 0")
         return total_sz, partial_sz, remain_sz
 
-    def _cancel_and_notify_on_stop(self, algo_id: str) -> None:
-        cfg = self.cfg
-        try:
-            self.client.cancel_algo_order(cfg.symbol, algo_id)
-            msg = f"🛑 [{cfg.symbol}] Đã dừng bot & tự động hủy lệnh SL (algoId={algo_id})."
-            log.info(msg)
-        except Exception as exc:
-            msg = f"⚠️ [{cfg.symbol}] Đã dừng bot nhưng hủy SL (algoId={algo_id}) lỗi: {exc}"
-            log.warning(msg)
-        notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
+    def _validate(self) -> tuple[Decimal, Decimal, Decimal]:
+        return self.validate()
 
     def _restore_sl(self, sz_str: str, sl_str: str, prefix: str) -> None:
         cfg = self.cfg
@@ -98,16 +84,30 @@ class PartialTPTrailingSkill:
         max_ticks: int | None = None,
         stop_event: threading.Event | None = None,
     ) -> str:
-        total_sz, partial_sz, remain_sz = self._validate()
+        total_sz, partial_sz, remain_sz = self.validate()
         cfg = self.cfg
 
-        sl_price = _calc_price(cfg.entry_price, -cfg.sl_pct)
-        sl_str = _fmt_num(sl_price)
+        tick_sz, lot_sz = fetch_instrument_filters(self.client, cfg.symbol, logger=log)
+        px_decimals = step_decimals(tick_sz)
+        sz_decimals = step_decimals(lot_sz)
+
+        if lot_sz is not None:
+            total_sz = round_to_step(total_sz, lot_sz)
+            partial_sz = round_to_step(total_sz * Decimal(str(cfg.partial_pct)) / Decimal(100), lot_sz)
+            remain_sz = round_to_step(total_sz - partial_sz, lot_sz)
+            if total_sz <= 0 or partial_sz <= 0 or remain_sz <= 0:
+                raise ValueError("Số lượng chia chốt lời và phần còn lại sau khi làm tròn theo lotSz phải > 0")
+
+        sl_price_dec = round_to_step(_calc_price(cfg.entry_price, -cfg.sl_pct), tick_sz)
+        if sl_price_dec <= 0:
+            raise ValueError("Giá SL sau khi làm tròn theo tickSz phải > 0")
+        sl_price = float(sl_price_dec)
+        sl_str = _fmt_num(sl_price_dec, max_decimals=px_decimals)
         trigger_price = _calc_price(cfg.entry_price, cfg.trigger_pct)
 
-        sz_total = _fmt_num(total_sz)
-        sz_partial = _fmt_num(partial_sz)
-        sz_remain = _fmt_num(remain_sz)
+        sz_total = _fmt_num(total_sz, max_decimals=sz_decimals)
+        sz_partial = _fmt_num(partial_sz, max_decimals=sz_decimals)
+        sz_remain = _fmt_num(remain_sz, max_decimals=sz_decimals)
         callback_ratio = _fmt_num(cfg.callback_pct / 100.0, max_decimals=4)
 
         log.info(
@@ -137,7 +137,7 @@ class PartialTPTrailingSkill:
         try:
             while max_ticks is None or ticks < max_ticks:
                 if stop_event and stop_event.is_set():
-                    self._cancel_and_notify_on_stop(algo_id)
+                    cancel_and_notify_on_stop(self.client, cfg, algo_id, notify_fn=notify, logger=log)
                     return "stopped"
 
                 ticks += 1
@@ -148,7 +148,12 @@ class PartialTPTrailingSkill:
                     _wait(stop_event, cfg.poll_interval_sec)
                     continue
 
-                if last_price <= sl_price:
+                if not math.isfinite(last_price) or last_price <= 0:
+                    log.warning("Giá nhận về không hợp lệ (%s), sẽ thử lại", last_price)
+                    _wait(stop_event, cfg.poll_interval_sec)
+                    continue
+
+                if last_price <= sl_price or ticks % ALGO_STATE_CHECK_INTERVAL == 0:
                     try:
                         state = self.client.get_algo_order_state(algo_id)
                     except Exception as exc:
@@ -218,7 +223,7 @@ class PartialTPTrailingSkill:
 
                 _wait(stop_event, cfg.poll_interval_sec)
         except KeyboardInterrupt:
-            self._cancel_and_notify_on_stop(algo_id)
+            cancel_and_notify_on_stop(self.client, cfg, algo_id, notify_fn=notify, logger=log)
             return "stopped"
 
         return "max_ticks_reached"

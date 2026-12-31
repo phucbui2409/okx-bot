@@ -6,6 +6,9 @@ DEFAULT_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 DEFAULT_ACTIVE_SKILL = "partial_tp_trailing"
 DEFAULT_SL_STEPS = "1.0:0.2,2.0:1.0,4.0:2.5"
 DEFAULT_DCA_RATIOS = "50,50"
+DEFAULT_DCA_DROP_PCT = 0.8
+DEFAULT_TRIGGER_PCT = 1.5
+DEFAULT_CALLBACK_PCT = 0.8
 
 
 def _load_dotenv(env_path: Path, override: bool = False) -> None:
@@ -43,7 +46,7 @@ class Config:
     dca_enabled: bool = False
     dca_total_usdt: float = 0.0
     dca_ratios: str = DEFAULT_DCA_RATIOS
-    dca_drop_pct: float = 0.8
+    dca_drop_pct: float = DEFAULT_DCA_DROP_PCT
 
 
 def load_config(env_file: str | Path | None = None, override: bool = False) -> Config:
@@ -54,12 +57,12 @@ def load_config(env_file: str | Path | None = None, override: bool = False) -> C
         secret_key=os.environ.get("OKX_SECRET_KEY", ""),
         passphrase=os.environ.get("OKX_PASSPHRASE", ""),
         demo=os.environ.get("OKX_DEMO", "1") == "1",
-        symbol=os.environ.get("SYMBOL", "BTC-USDT"),
+        symbol=os.environ.get("SYMBOL", "BTC-USDT").strip().upper() or "BTC-USDT",
         entry_price=float(os.environ.get("ENTRY_PRICE", "") or "0"),
         size_base=float(os.environ.get("SIZE_BASE", "0")),
         sl_pct=float(os.environ.get("SL_PCT", "1.0")),
-        trigger_pct=float(os.environ.get("TRIGGER_PCT", "1.0")),
-        callback_pct=float(os.environ.get("CALLBACK_PCT", "1.5")),
+        trigger_pct=float(os.environ.get("TRIGGER_PCT", str(DEFAULT_TRIGGER_PCT)) or str(DEFAULT_TRIGGER_PCT)),
+        callback_pct=float(os.environ.get("CALLBACK_PCT", str(DEFAULT_CALLBACK_PCT)) or str(DEFAULT_CALLBACK_PCT)),
         poll_interval_sec=float(os.environ.get("POLL_INTERVAL_SEC", "1.0")),
         discord_webhook_url=os.environ.get("DISCORD_WEBHOOK_URL", ""),
         bell_enabled=os.environ.get("BELL_ENABLED", "0") == "1",
@@ -69,5 +72,5 @@ def load_config(env_file: str | Path | None = None, override: bool = False) -> C
         dca_enabled=os.environ.get("DCA_ENABLED", "0") == "1",
         dca_total_usdt=float(os.environ.get("DCA_TOTAL_USDT", "") or "0"),
         dca_ratios=os.environ.get("DCA_RATIOS", DEFAULT_DCA_RATIOS).strip() or DEFAULT_DCA_RATIOS,
-        dca_drop_pct=float(os.environ.get("DCA_DROP_PCT", "1.0") or "1.0"),
+        dca_drop_pct=float(os.environ.get("DCA_DROP_PCT", str(DEFAULT_DCA_DROP_PCT)) or str(DEFAULT_DCA_DROP_PCT)),
     )
