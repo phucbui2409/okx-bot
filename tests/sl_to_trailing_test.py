@@ -1,7 +1,9 @@
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
 from core.config import Config
+from core.okx_client import OKXClient
 from skills.sl_to_trailing import SLToTrailingSkill
 
 
@@ -27,24 +29,24 @@ class TestSLToTrailingSkill(unittest.TestCase):
     @patch("skills.sl_to_trailing.notify")
     def test_switches_to_trailing_when_trigger_hit(self, mock_notify: MagicMock) -> None:
         client = MagicMock()
-        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "12345"}]}
+        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "12345", "sCode": "0"}]}
         client.get_last_price.side_effect = [49900.0, 50200.0, 50500.0]
-        client.cancel_algo_order.return_value = {"code": "0", "data": [{"algoId": "12345"}]}
-        client.place_trailing_stop.return_value = {"code": "0", "data": [{"algoId": "99999"}]}
+        client.cancel_algo_order.return_value = {"code": "0", "data": [{"algoId": "12345", "sCode": "0"}]}
+        client.place_trailing_stop.return_value = {"code": "0", "data": [{"algoId": "99999", "sCode": "0"}]}
 
         skill = SLToTrailingSkill(client, _make_cfg())
         result = skill.run()
 
         self.assertEqual(result, "switched_to_trailing")
-        client.place_stop_loss.assert_called_once_with("BTC-USDT", "0.02", "49500.00")
+        client.place_stop_loss.assert_called_once_with("BTC-USDT", "0.02", "49500")
         client.cancel_algo_order.assert_called_once_with("BTC-USDT", "12345")
-        client.place_trailing_stop.assert_called_once_with("BTC-USDT", "0.02", "0.0150")
+        client.place_trailing_stop.assert_called_once_with("BTC-USDT", "0.02", "0.015")
         mock_notify.assert_called_once()
 
     @patch("skills.sl_to_trailing.notify")
     def test_stops_safely_if_cancel_sl_fails(self, mock_notify: MagicMock) -> None:
         client = MagicMock()
-        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "12345"}]}
+        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "12345", "sCode": "0"}]}
         client.get_last_price.return_value = 50600.0
         client.cancel_algo_order.side_effect = RuntimeError("already filled")
 
@@ -55,23 +57,44 @@ class TestSLToTrailingSkill(unittest.TestCase):
         client.place_trailing_stop.assert_not_called()
         mock_notify.assert_called_once()
 
-    def test_rejects_invalid_config(self) -> None:
+    @patch("skills.sl_to_trailing.notify")
+    def test_replaces_sl_if_trailing_stop_fails(self, mock_notify: MagicMock) -> None:
         client = MagicMock()
-        skill = SLToTrailingSkill(client, _make_cfg(entry_price=0.0))
-        with self.assertRaises(ValueError):
-            skill.run()
-
-    def test_max_ticks_without_trigger(self) -> None:
-        client = MagicMock()
-        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "12345"}]}
-        client.get_last_price.return_value = 49800.0
+        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "12345", "sCode": "0"}]}
+        client.get_last_price.return_value = 50600.0
+        client.cancel_algo_order.return_value = {"code": "0", "data": [{"algoId": "12345", "sCode": "0"}]}
+        client.place_trailing_stop.side_effect = RuntimeError("API error")
 
         skill = SLToTrailingSkill(client, _make_cfg())
-        result = skill.run(max_ticks=3)
+        result = skill.run()
 
-        self.assertEqual(result, "max_ticks_reached")
-        client.cancel_algo_order.assert_not_called()
-        client.place_trailing_stop.assert_not_called()
+        self.assertEqual(result, "trailing_failed")
+        self.assertEqual(client.place_stop_loss.call_count, 2)
+        mock_notify.assert_called_once()
+
+    def test_rejects_invalid_config(self) -> None:
+        client = MagicMock()
+        for bad in [{"entry_price": 0.0}, {"sl_pct": 100.0}, {"trigger_pct": 0.0}, {"callback_pct": 0.0}]:
+            with self.assertRaises(ValueError):
+                SLToTrailingSkill(client, _make_cfg(**bad)).run()
+
+    def test_stop_event_stops_loop(self) -> None:
+        client = MagicMock()
+        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "12345", "sCode": "0"}]}
+        ev = threading.Event()
+        ev.set()
+
+        result = SLToTrailingSkill(client, _make_cfg()).run(stop_event=ev)
+        self.assertEqual(result, "stopped")
+        client.get_last_price.assert_not_called()
+
+    def test_ensure_ok_rejects_bad_scode(self) -> None:
+        with self.assertRaises(RuntimeError):
+            OKXClient._ensure_ok(
+                {"code": "0", "data": [{"sCode": "51006", "sMsg": "Order price invalid"}]},
+                "place_stop_loss",
+                check_item_code=True,
+            )
 
 
 if __name__ == "__main__":

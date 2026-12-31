@@ -2,8 +2,10 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+DEFAULT_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 
-def _load_dotenv(env_path: Path) -> None:
+
+def _load_dotenv(env_path: Path, override: bool = False) -> None:
     if not env_path.exists():
         return
     for raw_line in env_path.read_text(encoding="utf-8").splitlines():
@@ -11,7 +13,10 @@ def _load_dotenv(env_path: Path) -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        os.environ.setdefault(key.strip(), value.strip())
+        if override:
+            os.environ[key.strip()] = value.strip()
+        else:
+            os.environ.setdefault(key.strip(), value.strip())
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,8 +35,9 @@ class Config:
     discord_webhook_url: str = ""
 
 
-def load_config(env_file: str = ".env") -> Config:
-    _load_dotenv(Path(env_file))
+def load_config(env_file: str | Path | None = None, override: bool = False) -> Config:
+    path = Path(env_file) if env_file else DEFAULT_ENV_PATH
+    _load_dotenv(path, override=override)
     return Config(
         api_key=os.environ.get("OKX_API_KEY", ""),
         secret_key=os.environ.get("OKX_SECRET_KEY", ""),

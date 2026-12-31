@@ -1,23 +1,21 @@
 import logging
-import os
 import threading
 import tkinter as tk
-from pathlib import Path
 from tkinter import messagebox, scrolledtext, ttk
 
-from core.config import Config, load_config
+from core.config import DEFAULT_ENV_PATH, Config, load_config
 from core.notifier import notify
 from core.okx_client import OKXClient
 from skills.sl_to_trailing import SLToTrailingSkill
 
-ENV_PATH = Path(".env")
+MAX_LOG_LINES = 500
 
 
 def save_env_values(updates: dict[str, str]) -> None:
     lines: list[str] = []
     seen: set[str] = set()
-    if ENV_PATH.exists():
-        for raw in ENV_PATH.read_text(encoding="utf-8").splitlines():
+    if DEFAULT_ENV_PATH.exists():
+        for raw in DEFAULT_ENV_PATH.read_text(encoding="utf-8").splitlines():
             stripped = raw.strip()
             if stripped and not stripped.startswith("#") and "=" in stripped:
                 key = stripped.split("=", 1)[0].strip()
@@ -29,23 +27,37 @@ def save_env_values(updates: dict[str, str]) -> None:
     for key, val in updates.items():
         if key not in seen:
             lines.append(f"{key}={val}")
-    ENV_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    DEFAULT_ENV_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 class TextLogHandler(logging.Handler):
-    def __init__(self, widget: scrolledtext.ScrolledText) -> None:
+    def __init__(self, widget: scrolledtext.ScrolledText, is_closing) -> None:
         super().__init__()
         self.widget = widget
+        self.is_closing = is_closing
 
     def emit(self, record: logging.LogRecord) -> None:
+        if self.is_closing():
+            return
         msg = self.format(record) + "\n"
-        self.widget.after(0, self._append, msg)
+        try:
+            self.widget.after(0, self._append, msg)
+        except (tk.TclError, RuntimeError):
+            pass
 
     def _append(self, msg: str) -> None:
-        self.widget.configure(state="normal")
-        self.widget.insert(tk.END, msg)
-        self.widget.see(tk.END)
-        self.widget.configure(state="disabled")
+        if self.is_closing():
+            return
+        try:
+            self.widget.configure(state="normal")
+            self.widget.insert(tk.END, msg)
+            line_count = int(self.widget.index("end-1c").split(".")[0])
+            if line_count > MAX_LOG_LINES:
+                self.widget.delete("1.0", f"{line_count - MAX_LOG_LINES}.0")
+            self.widget.see(tk.END)
+            self.widget.configure(state="disabled")
+        except tk.TclError:
+            pass
 
 
 class BotDashboard(tk.Tk):
@@ -55,7 +67,10 @@ class BotDashboard(tk.Tk):
         self.geometry("540x520")
         self.resizable(False, False)
 
-        self.cfg = load_config(str(ENV_PATH))
+        self._closing = False
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self.cfg = load_config(DEFAULT_ENV_PATH)
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
 
@@ -70,19 +85,22 @@ class BotDashboard(tk.Tk):
         self._build_skills_tab()
         self._build_webhook_tab()
 
-        handler = TextLogHandler(self.log_box)
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        handler = TextLogHandler(self.log_box, lambda: self._closing)
         handler.setFormatter(logging.Formatter("%(asctime)s | %(message)s", "%H:%M:%S"))
         logging.getLogger().addHandler(handler)
         logging.getLogger().setLevel(logging.INFO)
 
+    def _on_close(self) -> None:
+        self._closing = True
+        self._stop_event.set()
+        self.destroy()
+
     def _build_skills_tab(self) -> None:
         f = self.tab_skills
-        ttk.Label(f, text="Skill đang dùng:").grid(row=0, column=0, sticky="w", pady=4)
-        self.skill_var = tk.StringVar(value="sl_to_trailing")
-        ttk.Combobox(f, textvariable=self.skill_var, values=["sl_to_trailing"], state="readonly", width=22).grid(
-            row=0, column=1, sticky="w", pady=4
+        ttk.Label(f, text="Skill: sl_to_trailing", font=("Segoe UI", 10, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=4
         )
-
         self.demo_var = tk.BooleanVar(value=self.cfg.demo)
         ttk.Checkbutton(f, text="Chế độ Demo (khuyên dùng)", variable=self.demo_var).grid(
             row=0, column=2, sticky="w", padx=8
@@ -108,6 +126,8 @@ class BotDashboard(tk.Tk):
         btn_frame.grid(row=8, column=0, columnspan=3, sticky="w", pady=10)
         self.btn_start = ttk.Button(btn_frame, text="▶ Chạy Skill", command=self._start_skill)
         self.btn_start.pack(side="left", padx=(0, 8))
+        self.btn_stop = ttk.Button(btn_frame, text="■ Dừng", command=self._stop_skill, state="disabled")
+        self.btn_stop.pack(side="left", padx=(0, 8))
         ttk.Button(btn_frame, text="💾 Lưu thông số", command=self._save_skill_cfg).pack(side="left")
 
         ttk.Label(f, text="Nhật ký hoạt động:").grid(row=9, column=0, columnspan=3, sticky="w", pady=(6, 2))
@@ -136,60 +156,91 @@ class BotDashboard(tk.Tk):
             justify="left",
         ).pack(anchor="w", pady=(20, 0))
 
-    def _collect_env(self) -> dict[str, str]:
-        return {
-            "OKX_DEMO": "1" if self.demo_var.get() else "0",
-            "SYMBOL": self.vars["SYMBOL"].get().strip(),
-            "ENTRY_PRICE": self.vars["ENTRY_PRICE"].get().strip(),
-            "SIZE_BASE": self.vars["SIZE_BASE"].get().strip(),
-            "SL_PCT": self.vars["SL_PCT (%)"].get().strip(),
-            "TRIGGER_PCT": self.vars["TRIGGER_PCT (%)"].get().strip(),
-            "CALLBACK_PCT": self.vars["CALLBACK_PCT (%)"].get().strip(),
-            "POLL_INTERVAL_SEC": self.vars["POLL_INTERVAL_SEC"].get().strip(),
-            "DISCORD_WEBHOOK_URL": self.webhook_var.get().strip(),
-        }
+    def _parse_cfg(self) -> Config | None:
+        fresh = load_config(DEFAULT_ENV_PATH, override=True)
+        try:
+            return Config(
+                api_key=fresh.api_key,
+                secret_key=fresh.secret_key,
+                passphrase=fresh.passphrase,
+                demo=self.demo_var.get(),
+                symbol=self.vars["SYMBOL"].get().strip(),
+                entry_price=float(self.vars["ENTRY_PRICE"].get().strip()),
+                size_base=float(self.vars["SIZE_BASE"].get().strip()),
+                sl_pct=float(self.vars["SL_PCT (%)"].get().strip()),
+                trigger_pct=float(self.vars["TRIGGER_PCT (%)"].get().strip()),
+                callback_pct=float(self.vars["CALLBACK_PCT (%)"].get().strip()),
+                poll_interval_sec=float(self.vars["POLL_INTERVAL_SEC"].get().strip()),
+                discord_webhook_url=self.webhook_var.get().strip(),
+            )
+        except ValueError:
+            messagebox.showerror("Sai định dạng", "Vui lòng chỉ nhập số (dùng dấu chấm '.' cho thập phân).")
+            return None
 
     def _save_skill_cfg(self) -> None:
-        save_env_values(self._collect_env())
+        cfg = self._parse_cfg()
+        if not cfg:
+            return
+        save_env_values(
+            {
+                "OKX_DEMO": "1" if cfg.demo else "0",
+                "SYMBOL": cfg.symbol,
+                "ENTRY_PRICE": str(cfg.entry_price),
+                "SIZE_BASE": str(cfg.size_base),
+                "SL_PCT": str(cfg.sl_pct),
+                "TRIGGER_PCT": str(cfg.trigger_pct),
+                "CALLBACK_PCT": str(cfg.callback_pct),
+                "POLL_INTERVAL_SEC": str(cfg.poll_interval_sec),
+                "DISCORD_WEBHOOK_URL": cfg.discord_webhook_url,
+            }
+        )
         logging.info("Đã lưu thông số skill vào .env")
 
     def _save_webhook(self) -> None:
         save_env_values({"DISCORD_WEBHOOK_URL": self.webhook_var.get().strip()})
-        os.environ["DISCORD_WEBHOOK_URL"] = self.webhook_var.get().strip()
         messagebox.showinfo("OKX Bot", "Đã lưu Discord Webhook URL vào .env!")
 
     def _test_webhook(self) -> None:
         url = self.webhook_var.get().strip()
-        threading.Thread(
-            target=notify,
-            args=(url, "🔔 Test thông báo từ OKX Bot thành công!"),
-            daemon=True,
-        ).start()
+        if not url:
+            messagebox.showwarning("Chưa có URL", "Bạn chưa nhập Discord Webhook URL (vẫn sẽ chỉ kêu chuông).")
+
+        def _do_test() -> None:
+            ok = notify(url, "🔔 Test thông báo từ OKX Bot thành công!")
+            if url and not ok and not self._closing:
+                try:
+                    self.after(0, lambda: messagebox.showerror("Lỗi Webhook", "Không gửi được Discord Webhook. Kiểm tra lại URL."))
+                except (tk.TclError, RuntimeError):
+                    pass
+
+        threading.Thread(target=_do_test, daemon=True).start()
+
+    def _stop_skill(self) -> None:
+        self._stop_event.set()
+        self.btn_stop.configure(state="disabled")
 
     def _start_skill(self) -> None:
         if self._worker and self._worker.is_alive():
             messagebox.showinfo("OKX Bot", "Skill đang chạy rồi.")
             return
-        self._save_skill_cfg()
-        cfg = Config(
-            api_key=self.cfg.api_key or os.environ.get("OKX_API_KEY", ""),
-            secret_key=self.cfg.secret_key or os.environ.get("OKX_SECRET_KEY", ""),
-            passphrase=self.cfg.passphrase or os.environ.get("OKX_PASSPHRASE", ""),
-            demo=self.demo_var.get(),
-            symbol=self.vars["SYMBOL"].get().strip(),
-            entry_price=float(self.vars["ENTRY_PRICE"].get()),
-            size_base=float(self.vars["SIZE_BASE"].get()),
-            sl_pct=float(self.vars["SL_PCT (%)"].get()),
-            trigger_pct=float(self.vars["TRIGGER_PCT (%)"].get()),
-            callback_pct=float(self.vars["CALLBACK_PCT (%)"].get()),
-            poll_interval_sec=float(self.vars["POLL_INTERVAL_SEC"].get()),
-            discord_webhook_url=self.webhook_var.get().strip(),
-        )
+        cfg = self._parse_cfg()
+        if not cfg:
+            return
         if not (cfg.api_key and cfg.secret_key and cfg.passphrase):
             messagebox.showwarning("Thiếu API Key", "Hãy điền OKX_API_KEY, OKX_SECRET_KEY, OKX_PASSPHRASE trong .env.")
             return
+        if not cfg.demo:
+            confirm = messagebox.askyesno(
+                "Cảnh báo tiền thật",
+                "Bạn đang TẮT chế độ Demo! Bot sẽ đặt lệnh bằng TIỀN THẬT.\nBạn có chắc chắn muốn tiếp tục?",
+            )
+            if not confirm:
+                return
 
+        self._save_skill_cfg()
+        self._stop_event.clear()
         self.btn_start.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
         self._worker = threading.Thread(target=self._run_worker, args=(cfg,), daemon=True)
         self._worker.start()
 
@@ -197,13 +248,21 @@ class BotDashboard(tk.Tk):
         client = OKXClient(cfg.api_key, cfg.secret_key, cfg.passphrase, demo=cfg.demo)
         try:
             skill = SLToTrailingSkill(client, cfg)
-            result = skill.run()
+            result = skill.run(stop_event=self._stop_event)
             logging.info("Hoàn tất skill | trạng thái=%s", result)
         except Exception as exc:
             logging.error("Lỗi khi chạy skill: %s", exc)
         finally:
             client.close()
-            self.after(0, lambda: self.btn_start.configure(state="normal"))
+            if not self._closing:
+                try:
+                    self.after(0, self._reset_buttons)
+                except (tk.TclError, RuntimeError):
+                    pass
+
+    def _reset_buttons(self) -> None:
+        self.btn_start.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
 
 
 if __name__ == "__main__":

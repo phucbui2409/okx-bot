@@ -45,52 +45,62 @@ class OKXClient:
         return headers
 
     @staticmethod
-    def _ensure_ok(data: dict[str, Any], action: str) -> dict[str, Any]:
+    def _ensure_ok(data: dict[str, Any], action: str, check_item_code: bool = False) -> dict[str, Any]:
         if data.get("code") != "0":
             raise RuntimeError(f"OKX {action} failed: {data.get('msg')} | data={data.get('data')}")
+        items = data.get("data")
+        if not items:
+            raise RuntimeError(f"OKX {action} returned empty data: {data}")
+        if check_item_code and items[0].get("sCode", "0") != "0":
+            raise RuntimeError(f"OKX {action} rejected: {items[0].get('sMsg')} (sCode={items[0].get('sCode')})")
         return data
+
+    def _post(self, path: str, payload: Any, action: str) -> dict[str, Any]:
+        body = json.dumps(payload)
+        resp = self._client.post(path, content=body, headers=self._headers("POST", path, body))
+        resp.raise_for_status()
+        return self._ensure_ok(resp.json(), action, check_item_code=True)
 
     def get_last_price(self, inst_id: str) -> float:
         path = f"/api/v5/market/ticker?instId={inst_id}"
-        resp = self._client.get(path)
+        headers = {"x-simulated-trading": "1"} if self.demo else {}
+        resp = self._client.get(path, headers=headers)
         resp.raise_for_status()
         data = self._ensure_ok(resp.json(), "get_last_price")
         return float(data["data"][0]["last"])
 
     def place_stop_loss(self, inst_id: str, sz: str, sl_trigger_px: str) -> dict[str, Any]:
-        path = "/api/v5/trade/order-algo"
-        body_dict = {
-            "instId": inst_id,
-            "tdMode": "cash",
-            "side": "sell",
-            "ordType": "conditional",
-            "sz": sz,
-            "slTriggerPx": sl_trigger_px,
-            "slOrdPx": "-1",
-        }
-        body = json.dumps(body_dict)
-        resp = self._client.post(path, content=body, headers=self._headers("POST", path, body))
-        resp.raise_for_status()
-        return self._ensure_ok(resp.json(), "place_stop_loss")
+        return self._post(
+            "/api/v5/trade/order-algo",
+            {
+                "instId": inst_id,
+                "tdMode": "cash",
+                "side": "sell",
+                "ordType": "conditional",
+                "sz": sz,
+                "slTriggerPx": sl_trigger_px,
+                "slOrdPx": "-1",
+            },
+            "place_stop_loss",
+        )
 
     def cancel_algo_order(self, inst_id: str, algo_id: str) -> dict[str, Any]:
-        path = "/api/v5/trade/cancel-algos"
-        body = json.dumps([{"instId": inst_id, "algoId": algo_id}])
-        resp = self._client.post(path, content=body, headers=self._headers("POST", path, body))
-        resp.raise_for_status()
-        return self._ensure_ok(resp.json(), "cancel_algo_order")
+        return self._post(
+            "/api/v5/trade/cancel-algos",
+            [{"instId": inst_id, "algoId": algo_id}],
+            "cancel_algo_order",
+        )
 
     def place_trailing_stop(self, inst_id: str, sz: str, callback_ratio: str) -> dict[str, Any]:
-        path = "/api/v5/trade/order-algo"
-        body_dict = {
-            "instId": inst_id,
-            "tdMode": "cash",
-            "side": "sell",
-            "ordType": "move_order_stop",
-            "sz": sz,
-            "callbackRatio": callback_ratio,
-        }
-        body = json.dumps(body_dict)
-        resp = self._client.post(path, content=body, headers=self._headers("POST", path, body))
-        resp.raise_for_status()
-        return self._ensure_ok(resp.json(), "place_trailing_stop")
+        return self._post(
+            "/api/v5/trade/order-algo",
+            {
+                "instId": inst_id,
+                "tdMode": "cash",
+                "side": "sell",
+                "ordType": "move_order_stop",
+                "sz": sz,
+                "callbackRatio": callback_ratio,
+            },
+            "place_trailing_stop",
+        )

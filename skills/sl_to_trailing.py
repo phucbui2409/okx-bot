@@ -1,59 +1,90 @@
 import logging
+import threading
 import time
+from decimal import Decimal
 
 from core.config import Config
 from core.notifier import notify
 from core.okx_client import OKXClient
-from skills.base import BaseSkill
 
 log = logging.getLogger(__name__)
 
 
-class SLToTrailingSkill(BaseSkill):
+def _fmt_num(value: float, max_decimals: int = 8) -> str:
+    d = Decimal(f"{value:.{max_decimals}f}").normalize()
+    s = format(d, "f")
+    return s if s != "-0" else "0"
+
+
+class SLToTrailingSkill:
     """Place fixed SL, then switch to Trailing Stop once price rises by trigger_pct%."""
 
     name = "sl_to_trailing"
 
     def __init__(self, client: OKXClient, cfg: Config) -> None:
-        super().__init__(client)
+        self.client = client
         self.cfg = cfg
 
-    def run(self, max_ticks: int | None = None) -> str:
+    def _validate(self) -> None:
         cfg = self.cfg
         if cfg.entry_price <= 0 or cfg.size_base <= 0:
             raise ValueError("ENTRY_PRICE và SIZE_BASE phải > 0")
+        if not (0 < cfg.sl_pct < 100):
+            raise ValueError("SL_PCT phải nằm trong khoảng (0, 100)")
+        if cfg.trigger_pct <= 0:
+            raise ValueError("TRIGGER_PCT phải > 0")
+        if cfg.callback_pct <= 0 or cfg.callback_pct >= 100:
+            raise ValueError("CALLBACK_PCT phải nằm trong khoảng (0, 100)")
+        if cfg.poll_interval_sec < 0:
+            raise ValueError("POLL_INTERVAL_SEC phải >= 0")
 
+    def run(
+        self,
+        max_ticks: int | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> str:
+        self._validate()
+        cfg = self.cfg
         sl_price = cfg.entry_price * (1.0 - cfg.sl_pct / 100.0)
         trigger_price = cfg.entry_price * (1.0 + cfg.trigger_pct / 100.0)
-        callback_ratio = f"{cfg.callback_pct / 100.0:.4f}"
-        sz = f"{cfg.size_base}"
+        sl_str = _fmt_num(sl_price)
+        sz = _fmt_num(cfg.size_base)
+        callback_ratio = _fmt_num(cfg.callback_pct / 100.0, max_decimals=4)
 
         log.info(
-            "Start %s | %s entry=%.2f sl=%.2f trigger=%.2f callback=%.2f%%",
+            "Start %s | %s entry=%s sl=%s trigger=%s callback=%s%%",
             self.name,
             cfg.symbol,
-            cfg.entry_price,
-            sl_price,
-            trigger_price,
-            cfg.callback_pct,
+            _fmt_num(cfg.entry_price),
+            sl_str,
+            _fmt_num(trigger_price),
+            _fmt_num(cfg.callback_pct),
         )
 
-        # 1. Đặt Stop-Loss cố định
-        sl_resp = self.client.place_stop_loss(cfg.symbol, sz, f"{sl_price:.2f}")
+        sl_resp = self.client.place_stop_loss(cfg.symbol, sz, sl_str)
         algo_id = sl_resp["data"][0]["algoId"]
-        log.info("SL placed | algoId=%s triggerPx=%.2f", algo_id, sl_price)
+        log.info("SL placed | algoId=%s triggerPx=%s", algo_id, sl_str)
 
-        # 2. Theo dõi giá tới khi đạt ngưỡng +trigger_pct%
         ticks = 0
         try:
             while max_ticks is None or ticks < max_ticks:
+                if stop_event and stop_event.is_set():
+                    log.info("Stopped by user (SL algoId=%s vẫn giữ trên sàn).", algo_id)
+                    return "stopped"
+
                 ticks += 1
-                last_price = self.client.get_last_price(cfg.symbol)
+                try:
+                    last_price = self.client.get_last_price(cfg.symbol)
+                except Exception as exc:
+                    log.warning("Lấy giá lỗi tạm thời (sẽ thử lại): %s", exc)
+                    time.sleep(cfg.poll_interval_sec)
+                    continue
+
                 if last_price >= trigger_price:
                     log.info(
-                        "Trigger hit! last=%.2f >= %.2f -> switching to Trailing Stop",
-                        last_price,
-                        trigger_price,
+                        "Trigger hit! last=%s >= %s -> switching to Trailing Stop",
+                        _fmt_num(last_price),
+                        _fmt_num(trigger_price),
                     )
                     try:
                         self.client.cancel_algo_order(cfg.symbol, algo_id)
@@ -62,17 +93,33 @@ class SLToTrailingSkill(BaseSkill):
                         log.warning(msg)
                         notify(cfg.discord_webhook_url, msg)
                         return "sl_cancel_failed"
-                    self.client.place_trailing_stop(cfg.symbol, sz, callback_ratio)
+
+                    try:
+                        self.client.place_trailing_stop(cfg.symbol, sz, callback_ratio)
+                    except Exception as exc:
+                        alert = f"🚨 [{cfg.symbol}] Đặt Trailing Stop LỖI sau khi đã hủy SL: {exc}. Đang thử đặt lại SL!"
+                        log.error(alert)
+                        try:
+                            self.client.place_stop_loss(cfg.symbol, sz, sl_str)
+                        except Exception as sl_exc:
+                            alert += f" | Đặt lại SL cũng LỖI: {sl_exc}"
+                        notify(cfg.discord_webhook_url, alert)
+                        return "trailing_failed"
+
                     msg = (
                         f"🔔 [{cfg.symbol}] Đã hủy SL & đặt Trailing Stop bán!\n"
-                        f"Giá kích hoạt: {last_price:.2f} | Số lượng: {sz} | Callback: {cfg.callback_pct:.2f}%"
+                        f"Giá kích hoạt: {_fmt_num(last_price)} | SL: {sz} | Callback: {_fmt_num(cfg.callback_pct)}%"
                     )
                     log.info("Trailing Stop placed | callbackRatio=%s", callback_ratio)
                     notify(cfg.discord_webhook_url, msg)
                     return "switched_to_trailing"
-                time.sleep(cfg.poll_interval_sec)
+
+                if stop_event:
+                    stop_event.wait(cfg.poll_interval_sec)
+                else:
+                    time.sleep(cfg.poll_interval_sec)
         except KeyboardInterrupt:
-            log.info("Stopped by user (SL algoId=%s vẫn đang giữ nguyên trên sàn).", algo_id)
+            log.info("Stopped by user (SL algoId=%s vẫn giữ trên sàn).", algo_id)
             return "stopped"
 
         return "max_ticks_reached"
