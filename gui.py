@@ -65,7 +65,8 @@ class BotDashboard(tk.Tk):
         super().__init__()
         self.title("OKX Bot — Bảng điều khiển")
         self.geometry("580x520")
-        self.resizable(False, False)
+        self.minsize(520, 460)
+        self.resizable(True, True)
 
         self._closing = False
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -132,7 +133,9 @@ class BotDashboard(tk.Tk):
 
         ttk.Label(f, text="Nhật ký hoạt động:").grid(row=9, column=0, columnspan=3, sticky="w", pady=(6, 2))
         self.log_box = scrolledtext.ScrolledText(f, height=9, width=60, state="disabled", font=("Consolas", 9))
-        self.log_box.grid(row=10, column=0, columnspan=3, sticky="ew")
+        self.log_box.grid(row=10, column=0, columnspan=3, sticky="nsew")
+        f.columnconfigure(1, weight=1)
+        f.rowconfigure(10, weight=1)
 
     def _build_webhook_tab(self) -> None:
         f = self.tab_webhook
