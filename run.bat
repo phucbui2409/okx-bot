@@ -29,5 +29,5 @@ if errorlevel 1 (
     )
 )
 
-python main.py
+python gui.py
 pause
