@@ -78,15 +78,19 @@ class TestSLToTrailingSkill(unittest.TestCase):
             with self.assertRaises(ValueError):
                 SLToTrailingSkill(client, _make_cfg(**bad)).run()
 
-    def test_stop_event_stops_loop(self) -> None:
+    @patch("skills.sl_to_trailing.notify")
+    def test_stop_event_stops_loop(self, mock_notify: MagicMock) -> None:
         client = MagicMock()
         client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "12345", "sCode": "0"}]}
+        client.cancel_algo_order.return_value = {"code": "0", "data": [{"algoId": "12345", "sCode": "0"}]}
         ev = threading.Event()
         ev.set()
 
         result = SLToTrailingSkill(client, _make_cfg()).run(stop_event=ev)
         self.assertEqual(result, "stopped")
         client.get_last_price.assert_not_called()
+        client.cancel_algo_order.assert_called_once_with("BTC-USDT", "12345")
+        self.assertEqual(mock_notify.call_count, 2)
 
     def test_ensure_ok_rejects_bad_scode(self) -> None:
         with self.assertRaises(RuntimeError):

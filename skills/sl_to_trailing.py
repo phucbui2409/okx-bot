@@ -38,6 +38,17 @@ class SLToTrailingSkill:
         if cfg.poll_interval_sec < 0:
             raise ValueError("POLL_INTERVAL_SEC phải >= 0")
 
+    def _cancel_and_notify_on_stop(self, algo_id: str) -> None:
+        cfg = self.cfg
+        try:
+            self.client.cancel_algo_order(cfg.symbol, algo_id)
+            msg = f"🛑 [{cfg.symbol}] Đã dừng bot & tự động hủy lệnh SL (algoId={algo_id})."
+            log.info(msg)
+        except Exception as exc:
+            msg = f"⚠️ [{cfg.symbol}] Đã dừng bot nhưng hủy SL (algoId={algo_id}) lỗi: {exc}"
+            log.warning(msg)
+        notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
+
     def run(
         self,
         max_ticks: int | None = None,
@@ -75,7 +86,7 @@ class SLToTrailingSkill:
         try:
             while max_ticks is None or ticks < max_ticks:
                 if stop_event and stop_event.is_set():
-                    log.info("Stopped by user (SL algoId=%s vẫn giữ trên sàn).", algo_id)
+                    self._cancel_and_notify_on_stop(algo_id)
                     return "stopped"
 
                 ticks += 1
@@ -125,7 +136,7 @@ class SLToTrailingSkill:
                 else:
                     time.sleep(cfg.poll_interval_sec)
         except KeyboardInterrupt:
-            log.info("Stopped by user (SL algoId=%s vẫn giữ trên sàn).", algo_id)
+            self._cancel_and_notify_on_stop(algo_id)
             return "stopped"
 
         return "max_ticks_reached"
