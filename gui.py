@@ -80,11 +80,14 @@ class BotDashboard(tk.Tk):
 
         self.tab_skills = ttk.Frame(notebook, padding=12)
         self.tab_webhook = ttk.Frame(notebook, padding=12)
+        self.tab_api = ttk.Frame(notebook, padding=12)
         notebook.add(self.tab_skills, text="Skills")
         notebook.add(self.tab_webhook, text="Webhook")
+        notebook.add(self.tab_api, text="API")
 
         self._build_skills_tab()
         self._build_webhook_tab()
+        self._build_api_tab()
 
         logging.getLogger("httpx").setLevel(logging.WARNING)
         handler = TextLogHandler(self.log_box, lambda: self._closing)
@@ -161,6 +164,46 @@ class BotDashboard(tk.Tk):
             ),
             justify="left",
         ).pack(anchor="w", pady=(20, 0))
+
+    def _build_api_tab(self) -> None:
+        f = self.tab_api
+        self.api_key_var = tk.StringVar(value=self.cfg.api_key)
+        self.secret_key_var = tk.StringVar(value=self.cfg.secret_key)
+        self.passphrase_var = tk.StringVar(value=self.cfg.passphrase)
+
+        ttk.Label(f, text="OKX API Key:").pack(anchor="w", pady=(4, 2))
+        ttk.Entry(f, textvariable=self.api_key_var, width=58).pack(anchor="w", pady=(0, 8))
+
+        ttk.Label(f, text="OKX Secret Key:").pack(anchor="w", pady=(2, 2))
+        ttk.Entry(f, textvariable=self.secret_key_var, width=58, show="*").pack(anchor="w", pady=(0, 8))
+
+        ttk.Label(f, text="OKX Passphrase:").pack(anchor="w", pady=(2, 2))
+        ttk.Entry(f, textvariable=self.passphrase_var, width=58, show="*").pack(anchor="w", pady=(0, 10))
+
+        btn_frame = ttk.Frame(f)
+        btn_frame.pack(anchor="w", pady=4)
+        ttk.Button(btn_frame, text="💾 Lưu API", command=self._save_api).pack(side="left", padx=(0, 8))
+
+        ttk.Label(
+            f,
+            text=(
+                "Lưu ý bảo mật:\n"
+                "• Chỉ bật quyền Read + Trade (KHÔNG bật Withdraw).\n"
+                "• Luôn dùng API Demo khi test với Chế độ Demo đang bật.\n"
+                "• Không chia sẻ ảnh chụp chứa API Key / Secret Key / Passphrase."
+            ),
+            justify="left",
+        ).pack(anchor="w", pady=(16, 0))
+
+    def _save_api(self) -> None:
+        save_env_values(
+            {
+                "OKX_API_KEY": self.api_key_var.get().strip(),
+                "OKX_SECRET_KEY": self.secret_key_var.get().strip(),
+                "OKX_PASSPHRASE": self.passphrase_var.get().strip(),
+            }
+        )
+        messagebox.showinfo("OKX Bot", "Đã lưu API Key vào .env!")
 
     def _parse_cfg(self) -> Config | None:
         fresh = load_config(DEFAULT_ENV_PATH, override=True)
