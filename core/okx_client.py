@@ -135,6 +135,20 @@ class OKXClient:
             "cancel_algo_order",
         )
 
+    def place_market_buy(self, inst_id: str, quote_sz: str) -> dict[str, Any]:
+        return self._post(
+            "/api/v5/trade/order",
+            {
+                "instId": inst_id,
+                "tdMode": "cash",
+                "side": "buy",
+                "ordType": "market",
+                "sz": quote_sz,
+                "tgtCcy": "quote_ccy",
+            },
+            "place_market_buy",
+        )
+
     def place_market_sell(self, inst_id: str, sz: str) -> dict[str, Any]:
         return self._post(
             "/api/v5/trade/order",

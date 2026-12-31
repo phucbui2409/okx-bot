@@ -1,3 +1,4 @@
+from dataclasses import replace
 import logging
 import threading
 import tkinter as tk
@@ -6,6 +7,7 @@ from tkinter import messagebox, scrolledtext, ttk
 from core.config import DEFAULT_ACTIVE_SKILL, DEFAULT_ENV_PATH, Config, load_config
 from core.notifier import notify
 from core.okx_client import OKXClient
+from skills.dca_entry import DCAEntrySkill
 from skills.partial_tp_trailing import PartialTPTrailingSkill
 from skills.step_trailing import StepTrailingSkill
 
@@ -72,8 +74,8 @@ class BotDashboard(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("OKX Bot — Bảng điều khiển")
-        self.geometry("620x600")
-        self.minsize(560, 540)
+        self.geometry("640x700")
+        self.minsize(580, 640)
         self.resizable(True, True)
 
         self._closing = False
@@ -131,11 +133,27 @@ class BotDashboard(tk.Tk):
 
         self.demo_var = tk.BooleanVar(value=self.cfg.demo)
         ttk.Checkbutton(f, text="Chế độ Demo (khuyên dùng)", variable=self.demo_var).grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(0, 6)
+            row=1, column=0, columnspan=3, sticky="w", pady=(0, 4)
         )
+
+        self.dca_var = tk.BooleanVar(value=self.cfg.dca_enabled)
+        self.dca_check = ttk.Checkbutton(
+            f,
+            text="Bật mua chia vốn (DCA)",
+            variable=self.dca_var,
+            command=self._sync_skill_fields,
+        )
+        self.dca_check.grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 6))
 
         fields = [
             ("SYMBOL", "Cặp giao dịch", str(self.cfg.symbol)),
+            (
+                "DCA_TOTAL_USDT",
+                "Tổng vốn DCA (USDT)",
+                "" if self.cfg.dca_total_usdt == 0 else str(self.cfg.dca_total_usdt),
+            ),
+            ("DCA_RATIOS", "Tỷ lệ chia (%)", self.cfg.dca_ratios),
+            ("DCA_DROP_PCT", "Giảm mỗi nhịp (%)", str(self.cfg.dca_drop_pct)),
             ("ENTRY_PRICE", "Giá đã mua (USDT)", "" if self.cfg.entry_price == 0 else str(self.cfg.entry_price)),
             ("SIZE_BASE", "Số lượng coin", str(self.cfg.size_base)),
             ("SL_PCT", "Cắt lỗ SL (%)", str(self.cfg.sl_pct)),
@@ -147,7 +165,7 @@ class BotDashboard(tk.Tk):
         ]
         self.vars: dict[str, tk.StringVar] = {}
         self.entries: dict[str, ttk.Entry] = {}
-        for i, (key, label, val) in enumerate(fields, start=2):
+        for i, (key, label, val) in enumerate(fields, start=3):
             ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=3, padx=(0, 8))
             var = tk.StringVar(value=val)
             self.vars[key] = var
@@ -157,7 +175,7 @@ class BotDashboard(tk.Tk):
 
         self._sync_skill_fields()
 
-        next_row = len(fields) + 2
+        next_row = len(fields) + 3
         btn_frame = ttk.Frame(f)
         btn_frame.grid(row=next_row, column=0, columnspan=3, sticky="w", pady=10)
         self.btn_start = ttk.Button(btn_frame, text="▶ Chạy Skill", command=self._start_skill)
@@ -178,8 +196,16 @@ class BotDashboard(tk.Tk):
     def _sync_skill_fields(self) -> None:
         skill_id = self._selected_skill_id()
         is_partial = skill_id == "partial_tp_trailing"
+        dca_on = self.dca_var.get()
         self.entries["PARTIAL_PCT"].configure(state="normal" if is_partial else "disabled")
         self.entries["SL_STEPS"].configure(state="disabled" if is_partial else "normal")
+
+        dca_state = "normal" if dca_on else "disabled"
+        manual_state = "disabled" if dca_on else "normal"
+        for key in ("DCA_TOTAL_USDT", "DCA_RATIOS", "DCA_DROP_PCT"):
+            self.entries[key].configure(state=dca_state)
+        for key in ("ENTRY_PRICE", "SIZE_BASE"):
+            self.entries[key].configure(state=manual_state)
 
     def _build_webhook_tab(self) -> None:
         f = self.tab_webhook
@@ -249,6 +275,7 @@ class BotDashboard(tk.Tk):
     def _parse_cfg(self) -> Config | None:
         fresh = load_config(DEFAULT_ENV_PATH, override=True)
         skill_id = self._selected_skill_id()
+        dca_on = self.dca_var.get()
         try:
             partial_raw = self.vars["PARTIAL_PCT"].get().strip()
             if not partial_raw and skill_id != "partial_tp_trailing":
@@ -257,14 +284,30 @@ class BotDashboard(tk.Tk):
             trigger_val = float(self.vars["TRIGGER_PCT"].get().strip())
             if not callback_raw and skill_id == "step_trailing" and trigger_val == 0:
                 callback_raw = "0.0"
+
+            entry_raw = self.vars["ENTRY_PRICE"].get().strip()
+            size_raw = self.vars["SIZE_BASE"].get().strip()
+            dca_total_raw = self.vars["DCA_TOTAL_USDT"].get().strip()
+            dca_drop_raw = self.vars["DCA_DROP_PCT"].get().strip()
+            if dca_on:
+                entry_val = float(entry_raw) if entry_raw else 0.0
+                size_val = float(size_raw) if size_raw else 0.0
+                dca_total_val = float(dca_total_raw)
+                dca_drop_val = float(dca_drop_raw)
+            else:
+                entry_val = float(entry_raw)
+                size_val = float(size_raw)
+                dca_total_val = float(dca_total_raw) if dca_total_raw else 0.0
+                dca_drop_val = float(dca_drop_raw) if dca_drop_raw else 1.0
+
             return Config(
                 api_key=fresh.api_key,
                 secret_key=fresh.secret_key,
                 passphrase=fresh.passphrase,
                 demo=self.demo_var.get(),
                 symbol=self.vars["SYMBOL"].get().strip(),
-                entry_price=float(self.vars["ENTRY_PRICE"].get().strip()),
-                size_base=float(self.vars["SIZE_BASE"].get().strip()),
+                entry_price=entry_val,
+                size_base=size_val,
                 sl_pct=float(self.vars["SL_PCT"].get().strip()),
                 trigger_pct=trigger_val,
                 callback_pct=float(callback_raw),
@@ -274,6 +317,10 @@ class BotDashboard(tk.Tk):
                 sl_steps=self.vars["SL_STEPS"].get().strip(),
                 partial_pct=float(partial_raw),
                 active_skill=skill_id,
+                dca_enabled=dca_on,
+                dca_total_usdt=dca_total_val,
+                dca_ratios=self.vars["DCA_RATIOS"].get().strip(),
+                dca_drop_pct=dca_drop_val,
             )
         except ValueError:
             messagebox.showerror("Sai định dạng", "Vui lòng chỉ nhập số (dùng dấu chấm '.' cho thập phân).")
@@ -288,7 +335,7 @@ class BotDashboard(tk.Tk):
                 "OKX_DEMO": "1" if cfg.demo else "0",
                 "ACTIVE_SKILL": cfg.active_skill,
                 "SYMBOL": cfg.symbol,
-                "ENTRY_PRICE": str(cfg.entry_price),
+                "ENTRY_PRICE": "" if cfg.entry_price == 0 else str(cfg.entry_price),
                 "SIZE_BASE": str(cfg.size_base),
                 "SL_PCT": str(cfg.sl_pct),
                 "PARTIAL_PCT": str(cfg.partial_pct),
@@ -298,9 +345,13 @@ class BotDashboard(tk.Tk):
                 "POLL_INTERVAL_SEC": str(cfg.poll_interval_sec),
                 "DISCORD_WEBHOOK_URL": cfg.discord_webhook_url,
                 "BELL_ENABLED": "1" if cfg.bell_enabled else "0",
+                "DCA_ENABLED": "1" if cfg.dca_enabled else "0",
+                "DCA_TOTAL_USDT": "" if cfg.dca_total_usdt == 0 else str(cfg.dca_total_usdt),
+                "DCA_RATIOS": cfg.dca_ratios,
+                "DCA_DROP_PCT": str(cfg.dca_drop_pct),
             }
         )
-        logging.info("Đã lưu thông số skill (%s) vào .env", cfg.active_skill)
+        logging.info("Đã lưu thông số skill (%s, DCA=%s) vào .env", cfg.active_skill, "BẬT" if cfg.dca_enabled else "TẮT")
 
     def _save_webhook(self) -> None:
         save_env_values(
@@ -357,6 +408,7 @@ class BotDashboard(tk.Tk):
         self.btn_start.configure(state="disabled")
         self.btn_stop.configure(state="normal")
         self.skill_combo.configure(state="disabled")
+        self.dca_check.configure(state="disabled")
         self._worker = threading.Thread(target=self._run_worker, args=(cfg,), daemon=True)
         self._worker.start()
 
@@ -370,7 +422,33 @@ class BotDashboard(tk.Tk):
     def _run_worker(self, cfg: Config) -> None:
         client = OKXClient(cfg.api_key, cfg.secret_key, cfg.passphrase, demo=cfg.demo)
         try:
-            skill = self._build_skill(client, cfg)
+            run_cfg = cfg
+            if cfg.dca_enabled:
+                dca_skill = DCAEntrySkill(client, cfg)
+                dca_res = dca_skill.run(stop_event=self._stop_event)
+                logging.info(
+                    "Hoàn tất skill [%s] | trạng thái=%s | đã mua=%d/%d | giá TB=%s | tổng coin=%s",
+                    dca_skill.name,
+                    dca_res.status,
+                    dca_res.filled_orders,
+                    dca_res.total_orders,
+                    dca_res.avg_entry_price,
+                    dca_res.total_base_size,
+                )
+                if dca_res.status != "completed" or self._stop_event.is_set():
+                    return
+                run_cfg = replace(
+                    cfg,
+                    entry_price=dca_res.avg_entry_price,
+                    size_base=dca_res.total_base_size,
+                )
+                logging.info(
+                    "Bàn giao DCA → [%s] | entry_price=%s | size_base=%s",
+                    run_cfg.active_skill,
+                    run_cfg.entry_price,
+                    run_cfg.size_base,
+                )
+            skill = self._build_skill(client, run_cfg)
             result = skill.run(stop_event=self._stop_event)
             logging.info("Hoàn tất skill [%s] | trạng thái=%s", skill.name, result)
         except Exception as exc:
@@ -387,6 +465,7 @@ class BotDashboard(tk.Tk):
         self.btn_start.configure(state="normal")
         self.btn_stop.configure(state="disabled")
         self.skill_combo.configure(state="readonly")
+        self.dca_check.configure(state="normal")
 
 
 if __name__ == "__main__":

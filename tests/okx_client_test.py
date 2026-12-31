@@ -71,6 +71,34 @@ class TestOKXClient(unittest.TestCase):
         self.assertIn("Crypto", err)
         self.assertIn("Gợi ý:", err)
 
+    def test_place_market_buy_payload_and_signature(self) -> None:
+        client = OKXClient("k", "secret", "p", demo=True)
+        try:
+            captured: dict = {}
+
+            def fake_post(path: str, content: bytes, headers: dict[str, str]) -> httpx.Response:
+                captured["path"] = path
+                captured["content"] = content
+                captured["headers"] = headers
+                req = httpx.Request("POST", f"https://www.okx.com{path}", content=content, headers=headers)
+                return httpx.Response(200, request=req, json={"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]})
+
+            client._client.post = MagicMock(side_effect=fake_post)
+            res = client.place_market_buy("BTC-USDT", "300")
+            self.assertEqual(res["data"][0]["ordId"], "b1")
+            self.assertEqual(captured["path"], "/api/v5/trade/order")
+            body_str = captured["content"].decode("utf-8")
+            self.assertIn('"ordType":"market"', body_str)
+            self.assertIn('"side":"buy"', body_str)
+            self.assertIn('"sz":"300"', body_str)
+            self.assertIn('"tgtCcy":"quote_ccy"', body_str)
+
+            ts = captured["headers"]["OK-ACCESS-TIMESTAMP"]
+            expected_sign = client._sign(ts, "POST", "/api/v5/trade/order", body_str)
+            self.assertEqual(captured["headers"]["OK-ACCESS-SIGN"], expected_sign)
+        finally:
+            client.close()
+
     def test_place_market_sell_payload_and_signature(self) -> None:
         client = OKXClient("k", "secret", "p", demo=True)
         try:

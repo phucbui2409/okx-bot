@@ -5,6 +5,7 @@ from pathlib import Path
 DEFAULT_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 DEFAULT_ACTIVE_SKILL = "partial_tp_trailing"
 DEFAULT_SL_STEPS = "1.0:0.2,2.0:1.0,4.0:2.5"
+DEFAULT_DCA_RATIOS = "30,30,40"
 
 
 def _load_dotenv(env_path: Path, override: bool = False) -> None:
@@ -39,6 +40,10 @@ class Config:
     sl_steps: str = DEFAULT_SL_STEPS
     partial_pct: float = 50.0
     active_skill: str = DEFAULT_ACTIVE_SKILL
+    dca_enabled: bool = False
+    dca_total_usdt: float = 0.0
+    dca_ratios: str = DEFAULT_DCA_RATIOS
+    dca_drop_pct: float = 1.0
 
 
 def load_config(env_file: str | Path | None = None, override: bool = False) -> Config:
@@ -61,4 +66,8 @@ def load_config(env_file: str | Path | None = None, override: bool = False) -> C
         sl_steps=os.environ.get("SL_STEPS", DEFAULT_SL_STEPS).strip(),
         partial_pct=float(os.environ.get("PARTIAL_PCT", "50.0") or "50.0"),
         active_skill=os.environ.get("ACTIVE_SKILL", DEFAULT_ACTIVE_SKILL).strip() or DEFAULT_ACTIVE_SKILL,
+        dca_enabled=os.environ.get("DCA_ENABLED", "0") == "1",
+        dca_total_usdt=float(os.environ.get("DCA_TOTAL_USDT", "") or "0"),
+        dca_ratios=os.environ.get("DCA_RATIOS", DEFAULT_DCA_RATIOS).strip() or DEFAULT_DCA_RATIOS,
+        dca_drop_pct=float(os.environ.get("DCA_DROP_PCT", "1.0") or "1.0"),
     )

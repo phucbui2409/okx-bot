@@ -1,0 +1,282 @@
+from dataclasses import replace
+from decimal import Decimal, ROUND_DOWN
+import threading
+import unittest
+from unittest.mock import MagicMock, call, patch
+
+from core.config import Config
+from skills.dca_entry import DCAEntrySkill, DCAResult, parse_dca_ratios
+from skills.partial_tp_trailing import PartialTPTrailingSkill
+from skills.step_trailing import StepTrailingSkill
+
+
+def _make_cfg(**overrides) -> Config:
+    base = dict(
+        api_key="k",
+        secret_key="s",
+        passphrase="p",
+        demo=True,
+        symbol="BTC-USDT",
+        entry_price=0.0,
+        size_base=0.0,
+        sl_pct=1.0,
+        trigger_pct=1.5,
+        callback_pct=0.8,
+        poll_interval_sec=0.0,
+        sl_steps="1.0:0.2,2.0:1.0",
+        partial_pct=50.0,
+        active_skill="partial_tp_trailing",
+        dca_enabled=True,
+        dca_total_usdt=1000.0,
+        dca_ratios="30,30,40",
+        dca_drop_pct=1.0,
+    )
+    base.update(overrides)
+    return Config(**base)
+
+
+class TestDCAEntrySkill(unittest.TestCase):
+    @patch("skills.dca_entry.notify")
+    def test_three_tranches_split_and_stepped_drops(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        # Nhịp 1: mua ngay 300 USDT @ 50000 -> mục tiêu nhịp 2: 49500 (-1%)
+        # Giá 49800, 49600 chưa đạt -> 49500 mua nhịp 2: 300 USDT -> mục tiêu nhịp 3: 49005 (-1%)
+        # Giá 49200 chưa đạt -> 49005 mua nhịp 3: 400 USDT
+        client.get_last_price.side_effect = [50000.0, 49800.0, 49600.0, 49500.0, 49200.0, 49005.0]
+        client.place_market_buy.side_effect = [
+            {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]},
+            {"code": "0", "data": [{"ordId": "b2", "sCode": "0"}]},
+            {"code": "0", "data": [{"ordId": "b3", "sCode": "0"}]},
+        ]
+
+        res = DCAEntrySkill(client, _make_cfg()).run()
+
+        self.assertIsInstance(res, DCAResult)
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(res.filled_orders, 3)
+        self.assertEqual(res.total_orders, 3)
+        self.assertEqual(res.total_quote_spent, 1000.0)
+        self.assertEqual(
+            client.place_market_buy.call_args_list,
+            [
+                call("BTC-USDT", "300"),
+                call("BTC-USDT", "300"),
+                call("BTC-USDT", "400"),
+            ],
+        )
+
+        expected_base = (
+            Decimal("300") / Decimal("50000")
+            + Decimal("300") / Decimal("49500")
+            + Decimal("400") / Decimal("49005")
+        )
+        expected_base_q = float(expected_base.quantize(Decimal("0.00000001"), rounding=ROUND_DOWN))
+        expected_avg = float((Decimal("1000") / expected_base).quantize(Decimal("0.00000001")))
+        self.assertEqual(res.total_base_size, expected_base_q)
+        self.assertEqual(res.avg_entry_price, expected_avg)
+        self.assertEqual(mock_notify.call_count, 3)
+
+    @patch("skills.dca_entry.notify")
+    def test_next_drop_uses_previous_fill_price(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        # Nhịp 1 @ 50000 (target2 = 49500)
+        # Nhịp 2 tụt sâu @ 49000 -> target3 phải tính -1% từ 49000 = 48510 (không mua ở 48800)
+        client.get_last_price.side_effect = [50000.0, 49000.0, 48800.0, 48510.0]
+        client.place_market_buy.side_effect = [
+            {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]},
+            {"code": "0", "data": [{"ordId": "b2", "sCode": "0"}]},
+            {"code": "0", "data": [{"ordId": "b3", "sCode": "0"}]},
+        ]
+
+        res = DCAEntrySkill(client, _make_cfg()).run()
+
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(res.filled_orders, 3)
+        self.assertEqual([f[0] for f in res.fills], [50000.0, 49000.0, 48510.0])
+        self.assertEqual(mock_notify.call_count, 3)
+
+    @patch("skills.dca_entry.notify")
+    def test_uses_avg_px_from_okx_response_when_present(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.get_last_price.side_effect = [50000.0, 49000.0]
+        client.place_market_buy.side_effect = [
+            {"code": "0", "data": [{"ordId": "b1", "sCode": "0", "avgPx": "50100"}]},
+            {"code": "0", "data": [{"ordId": "b2", "sCode": "0", "avgPx": "49050"}]},
+        ]
+
+        cfg = _make_cfg(dca_total_usdt=200.0, dca_ratios="50,50", dca_drop_pct=2.0)
+        res = DCAEntrySkill(client, cfg).run()
+
+        self.assertEqual(res.status, "completed")
+        self.assertEqual([f[0] for f in res.fills], [50100.0, 49050.0])
+
+    @patch("skills.dca_entry.notify")
+    def test_stop_event_before_first_buy(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        ev = threading.Event()
+        ev.set()
+
+        res = DCAEntrySkill(client, _make_cfg()).run(stop_event=ev)
+
+        self.assertEqual(res.status, "stopped")
+        self.assertEqual(res.filled_orders, 0)
+        self.assertEqual(res.total_quote_spent, 0.0)
+        self.assertEqual(res.total_base_size, 0.0)
+        self.assertEqual(res.avg_entry_price, 0.0)
+        client.get_last_price.assert_not_called()
+        client.place_market_buy.assert_not_called()
+        mock_notify.assert_called_once()
+        self.assertIn("0/3", mock_notify.call_args.args[1])
+
+    @patch("skills.dca_entry.notify")
+    def test_stop_event_midway_after_partial_fills_reports_exact_bought(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        ev = threading.Event()
+        prices = iter([50000.0, 49800.0])
+
+        def fake_price(_symbol: str) -> float:
+            px = next(prices)
+            if px == 49800.0:
+                ev.set()
+            return px
+
+        client.get_last_price.side_effect = fake_price
+        client.place_market_buy.return_value = {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]}
+
+        res = DCAEntrySkill(client, _make_cfg()).run(stop_event=ev)
+
+        self.assertEqual(res.status, "stopped")
+        self.assertEqual(res.filled_orders, 1)
+        self.assertEqual(res.total_orders, 3)
+        self.assertEqual(res.total_quote_spent, 300.0)
+        self.assertEqual(res.total_base_size, 0.006)
+        self.assertEqual(res.avg_entry_price, 50000.0)
+        client.place_market_buy.assert_called_once_with("BTC-USDT", "300")
+        self.assertEqual(mock_notify.call_count, 2)
+        stop_msg = mock_notify.call_args_list[-1].args[1]
+        self.assertIn("1/3", stop_msg)
+        self.assertIn("300", stop_msg)
+        self.assertIn("50000", stop_msg)
+
+    @patch("skills.dca_entry.notify")
+    def test_retries_transient_price_error_and_completes(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.get_last_price.side_effect = [
+            RuntimeError("network timeout"),
+            50000.0,
+            RuntimeError("502 bad gateway"),
+            49500.0,
+        ]
+        client.place_market_buy.side_effect = [
+            {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]},
+            {"code": "0", "data": [{"ordId": "b2", "sCode": "0"}]},
+        ]
+
+        cfg = _make_cfg(dca_total_usdt=500.0, dca_ratios="40,60", dca_drop_pct=1.0)
+        res = DCAEntrySkill(client, cfg).run()
+
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(res.filled_orders, 2)
+        self.assertEqual(res.total_quote_spent, 500.0)
+        self.assertEqual(mock_notify.call_count, 2)
+
+    @patch("skills.dca_entry.notify")
+    def test_buy_failure_midway_returns_partial_result_and_alerts(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.get_last_price.side_effect = [50000.0, 49500.0]
+        client.place_market_buy.side_effect = [
+            {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]},
+            RuntimeError("insufficient USDT"),
+        ]
+
+        res = DCAEntrySkill(client, _make_cfg()).run()
+
+        self.assertEqual(res.status, "buy_failed")
+        self.assertEqual(res.filled_orders, 1)
+        self.assertEqual(res.total_quote_spent, 300.0)
+        self.assertEqual(res.total_base_size, 0.006)
+        self.assertEqual(res.avg_entry_price, 50000.0)
+        self.assertEqual(mock_notify.call_count, 2)
+        self.assertIn("1/3", mock_notify.call_args_list[-1].args[1])
+
+    @patch("skills.dca_entry.notify")
+    def test_max_ticks_reached_returns_partial_result(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.get_last_price.side_effect = [50000.0, 50100.0, 50200.0]
+        client.place_market_buy.return_value = {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]}
+
+        res = DCAEntrySkill(client, _make_cfg()).run(max_ticks=3)
+
+        self.assertEqual(res.status, "max_ticks_reached")
+        self.assertEqual(res.filled_orders, 1)
+        self.assertEqual(res.total_quote_spent, 300.0)
+        self.assertEqual(mock_notify.call_count, 1)
+
+    @patch("skills.step_trailing.notify")
+    @patch("skills.partial_tp_trailing.notify")
+    @patch("skills.dca_entry.notify")
+    def test_dca_handoff_to_both_exit_skills(
+        self, _dca_notify: MagicMock, _ptp_notify: MagicMock, _step_notify: MagicMock
+    ) -> None:
+        # 50/50 of 1000 USDT @ 50000 & 50000 -> total_base=0.02, avg_entry=50000
+        for skill_cls, skill_id in [
+            (PartialTPTrailingSkill, "partial_tp_trailing"),
+            (StepTrailingSkill, "step_trailing"),
+        ]:
+            with self.subTest(skill=skill_id):
+                client = MagicMock()
+                client.get_last_price.side_effect = [50000.0, 49500.0, 50000.0]
+                client.place_market_buy.side_effect = [
+                    {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]},
+                    {"code": "0", "data": [{"ordId": "b2", "sCode": "0"}]},
+                ]
+                client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]}
+
+                cfg = _make_cfg(
+                    active_skill=skill_id,
+                    dca_total_usdt=1000.0,
+                    dca_ratios="50,50",
+                    dca_drop_pct=1.0,
+                )
+                dca_res = DCAEntrySkill(client, cfg).run()
+                self.assertEqual(dca_res.status, "completed")
+
+                exit_cfg = replace(cfg, entry_price=dca_res.avg_entry_price, size_base=dca_res.total_base_size)
+                exit_res = skill_cls(client, exit_cfg).run(max_ticks=1)
+                self.assertEqual(exit_res, "max_ticks_reached")
+                client.place_stop_loss.assert_called_once()
+                sl_args = client.place_stop_loss.call_args.args
+                self.assertEqual(sl_args[0], "BTC-USDT")
+                self.assertEqual(float(sl_args[1]), dca_res.total_base_size)
+
+    def test_parse_dca_ratios_validation(self) -> None:
+        self.assertEqual(parse_dca_ratios("30,30,40"), [30.0, 30.0, 40.0])
+        self.assertEqual(parse_dca_ratios(" 33.33, 33.33, 33.34 "), [33.33, 33.33, 33.34])
+        self.assertEqual(parse_dca_ratios("100"), [100.0])
+
+        for bad in ["", "   ", "50,30", "50,60", "0,100", "-10,110", "abc,50", "50,50,", "nan,100", "inf,0"]:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    parse_dca_ratios(bad)
+
+    def test_rejects_invalid_config(self) -> None:
+        client = MagicMock()
+        bad_cases = [
+            {"dca_total_usdt": 0.0},
+            {"dca_total_usdt": -100.0},
+            {"dca_total_usdt": float("nan")},
+            {"dca_drop_pct": 0.0},
+            {"dca_drop_pct": 100.0},
+            {"dca_drop_pct": -1.0},
+            {"dca_ratios": ""},
+            {"dca_ratios": "40,40"},
+            {"poll_interval_sec": -0.5},
+        ]
+        for bad in bad_cases:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    DCAEntrySkill(client, _make_cfg(**bad)).run()
+
+
+if __name__ == "__main__":
+    unittest.main()
