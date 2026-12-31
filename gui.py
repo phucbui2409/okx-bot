@@ -138,11 +138,14 @@ class BotDashboard(tk.Tk):
         f = self.tab_webhook
         ttk.Label(f, text="Discord Webhook URL:").pack(anchor="w", pady=(4, 4))
         self.webhook_var = tk.StringVar(value=self.cfg.discord_webhook_url)
-        ttk.Entry(f, textvariable=self.webhook_var, width=62).pack(anchor="w", pady=(0, 10))
+        ttk.Entry(f, textvariable=self.webhook_var, width=62).pack(anchor="w", pady=(0, 8))
+
+        self.bell_var = tk.BooleanVar(value=self.cfg.bell_enabled)
+        ttk.Checkbutton(f, text="Bật âm thanh chuông (Windows Beep)", variable=self.bell_var).pack(anchor="w", pady=(0, 10))
 
         btn_frame = ttk.Frame(f)
         btn_frame.pack(anchor="w", pady=4)
-        ttk.Button(btn_frame, text="💾 Lưu Webhook", command=self._save_webhook).pack(side="left", padx=(0, 8))
+        ttk.Button(btn_frame, text="💾 Lưu cấu hình", command=self._save_webhook).pack(side="left", padx=(0, 8))
         ttk.Button(btn_frame, text="🔔 Test thông báo (Chuông + Discord)", command=self._test_webhook).pack(side="left")
 
         ttk.Label(
@@ -172,6 +175,7 @@ class BotDashboard(tk.Tk):
                 callback_pct=float(self.vars["CALLBACK_PCT (%)"].get().strip()),
                 poll_interval_sec=float(self.vars["POLL_INTERVAL_SEC"].get().strip()),
                 discord_webhook_url=self.webhook_var.get().strip(),
+                bell_enabled=self.bell_var.get(),
             )
         except ValueError:
             messagebox.showerror("Sai định dạng", "Vui lòng chỉ nhập số (dùng dấu chấm '.' cho thập phân).")
@@ -192,21 +196,31 @@ class BotDashboard(tk.Tk):
                 "CALLBACK_PCT": str(cfg.callback_pct),
                 "POLL_INTERVAL_SEC": str(cfg.poll_interval_sec),
                 "DISCORD_WEBHOOK_URL": cfg.discord_webhook_url,
+                "BELL_ENABLED": "1" if cfg.bell_enabled else "0",
             }
         )
         logging.info("Đã lưu thông số skill vào .env")
 
     def _save_webhook(self) -> None:
-        save_env_values({"DISCORD_WEBHOOK_URL": self.webhook_var.get().strip()})
-        messagebox.showinfo("OKX Bot", "Đã lưu Discord Webhook URL vào .env!")
+        save_env_values(
+            {
+                "DISCORD_WEBHOOK_URL": self.webhook_var.get().strip(),
+                "BELL_ENABLED": "1" if self.bell_var.get() else "0",
+            }
+        )
+        messagebox.showinfo("OKX Bot", "Đã lưu cấu hình Webhook & âm thanh vào .env!")
 
     def _test_webhook(self) -> None:
         url = self.webhook_var.get().strip()
+        bell = self.bell_var.get()
+        if not url and not bell:
+            messagebox.showwarning("Chưa bật thông báo", "Bạn đang tắt chuông và chưa nhập Discord Webhook URL.")
+            return
         if not url:
-            messagebox.showwarning("Chưa có URL", "Bạn chưa nhập Discord Webhook URL (vẫn sẽ chỉ kêu chuông).")
+            messagebox.showwarning("Chưa có URL", "Bạn chưa nhập Discord Webhook URL (chỉ test tiếng chuông).")
 
         def _do_test() -> None:
-            ok = notify(url, "🔔 Test thông báo từ OKX Bot thành công!")
+            ok = notify(url, "🔔 Test thông báo từ OKX Bot thành công!", bell_enabled=bell)
             if url and not ok and not self._closing:
                 try:
                     self.after(0, lambda: messagebox.showerror("Lỗi Webhook", "Không gửi được Discord Webhook. Kiểm tra lại URL."))

@@ -91,7 +91,7 @@ class SLToTrailingSkill:
                     except Exception as exc:
                         msg = f"⚠️ [{cfg.symbol}] Hủy SL lỗi (có thể SL đã khớp bán): {exc}"
                         log.warning(msg)
-                        notify(cfg.discord_webhook_url, msg)
+                        notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
                         return "sl_cancel_failed"
 
                     try:
@@ -103,7 +103,7 @@ class SLToTrailingSkill:
                             self.client.place_stop_loss(cfg.symbol, sz, sl_str)
                         except Exception as sl_exc:
                             alert += f" | Đặt lại SL cũng LỖI: {sl_exc}"
-                        notify(cfg.discord_webhook_url, alert)
+                        notify(cfg.discord_webhook_url, alert, bell_enabled=cfg.bell_enabled)
                         return "trailing_failed"
 
                     msg = (
@@ -111,7 +111,7 @@ class SLToTrailingSkill:
                         f"Giá kích hoạt: {_fmt_num(last_price)} | SL: {sz} | Callback: {_fmt_num(cfg.callback_pct)}%"
                     )
                     log.info("Trailing Stop placed | callbackRatio=%s", callback_ratio)
-                    notify(cfg.discord_webhook_url, msg)
+                    notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
                     return "switched_to_trailing"
 
                 if stop_event:

@@ -33,6 +33,7 @@ class Config:
     callback_pct: float
     poll_interval_sec: float
     discord_webhook_url: str = ""
+    bell_enabled: bool = True
 
 
 def load_config(env_file: str | Path | None = None, override: bool = False) -> Config:
@@ -51,4 +52,5 @@ def load_config(env_file: str | Path | None = None, override: bool = False) -> C
         callback_pct=float(os.environ.get("CALLBACK_PCT", "1.5")),
         poll_interval_sec=float(os.environ.get("POLL_INTERVAL_SEC", "1.0")),
         discord_webhook_url=os.environ.get("DISCORD_WEBHOOK_URL", ""),
+        bell_enabled=os.environ.get("BELL_ENABLED", "1") == "1",
     )

@@ -35,6 +35,7 @@ def send_discord(webhook_url: str, message: str) -> bool:
         return False
 
 
-def notify(webhook_url: str, message: str) -> bool:
-    play_bell()
+def notify(webhook_url: str, message: str, bell_enabled: bool = True) -> bool:
+    if bell_enabled:
+        play_bell()
     return send_discord(webhook_url, message)
