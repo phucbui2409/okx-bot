@@ -1,0 +1,215 @@
+import threading
+import unittest
+from unittest.mock import MagicMock, call, patch
+
+from core.config import Config
+from skills.partial_tp_trailing import PartialTPTrailingSkill
+
+
+def _make_cfg(**overrides) -> Config:
+    base = dict(
+        api_key="k",
+        secret_key="s",
+        passphrase="p",
+        demo=True,
+        symbol="BTC-USDT",
+        entry_price=50000.0,
+        size_base=0.02,
+        sl_pct=1.0,
+        trigger_pct=1.0,
+        callback_pct=1.5,
+        partial_pct=50.0,
+        poll_interval_sec=0.0,
+        active_skill="partial_tp_trailing",
+    )
+    base.update(overrides)
+    return Config(**base)
+
+
+class TestPartialTPTrailingSkill(unittest.TestCase):
+    @patch("skills.partial_tp_trailing.notify")
+    def test_partial_tp_and_trailing_when_trigger_hit(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]}
+        client.get_last_price.side_effect = [49900.0, 50200.0, 50500.0]
+        client.cancel_algo_order.return_value = {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]}
+        client.place_market_sell.return_value = {"code": "0", "data": [{"ordId": "m1", "sCode": "0"}]}
+        client.place_trailing_stop.return_value = {"code": "0", "data": [{"algoId": "tr1", "sCode": "0"}]}
+
+        result = PartialTPTrailingSkill(client, _make_cfg()).run()
+
+        self.assertEqual(result, "partial_tp_and_trailing")
+        client.place_stop_loss.assert_called_once_with("BTC-USDT", "0.02", "49500")
+        client.cancel_algo_order.assert_called_once_with("BTC-USDT", "sl1")
+        client.place_market_sell.assert_called_once_with("BTC-USDT", "0.01")
+        client.place_trailing_stop.assert_called_once_with("BTC-USDT", "0.01", "0.015")
+        self.assertEqual(mock_notify.call_count, 2)
+
+    @patch("skills.partial_tp_trailing.notify")
+    def test_custom_partial_pct_preserves_exact_total_size(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]}
+        client.get_last_price.return_value = 51000.0
+        client.cancel_algo_order.return_value = {"code": "0", "data": [{"sCode": "0"}]}
+        client.place_market_sell.return_value = {"code": "0", "data": [{"ordId": "m1", "sCode": "0"}]}
+        client.place_trailing_stop.return_value = {"code": "0", "data": [{"algoId": "tr1", "sCode": "0"}]}
+
+        cfg = _make_cfg(size_base=0.03, partial_pct=33.33, callback_pct=0.8)
+        result = PartialTPTrailingSkill(client, cfg).run()
+
+        self.assertEqual(result, "partial_tp_and_trailing")
+        client.place_market_sell.assert_called_once_with("BTC-USDT", "0.009999")
+        client.place_trailing_stop.assert_called_once_with("BTC-USDT", "0.020001", "0.008")
+        self.assertEqual(mock_notify.call_count, 2)
+
+    @patch("skills.partial_tp_trailing.notify")
+    def test_detects_sl_filled_when_price_drops(self, mock_notify: MagicMock) -> None:
+        for state in ("effective", "canceled", "order_failed"):
+            with self.subTest(state=state):
+                mock_notify.reset_mock()
+                client = MagicMock()
+                client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]}
+                client.get_last_price.return_value = 49400.0
+                client.get_algo_order_state.return_value = state
+
+                result = PartialTPTrailingSkill(client, _make_cfg()).run()
+
+                self.assertEqual(result, "sl_filled")
+                client.get_algo_order_state.assert_called_once_with("sl1")
+                client.cancel_algo_order.assert_not_called()
+                client.place_market_sell.assert_not_called()
+                client.place_trailing_stop.assert_not_called()
+                self.assertEqual(mock_notify.call_count, 2)
+
+    @patch("skills.partial_tp_trailing.notify")
+    def test_stops_safely_if_cancel_sl_fails(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]}
+        client.get_last_price.return_value = 50600.0
+        client.cancel_algo_order.side_effect = RuntimeError("already filled")
+
+        result = PartialTPTrailingSkill(client, _make_cfg()).run()
+
+        self.assertEqual(result, "sl_cancel_failed")
+        client.place_market_sell.assert_not_called()
+        client.place_trailing_stop.assert_not_called()
+        self.assertEqual(mock_notify.call_count, 2)
+
+    @patch("skills.partial_tp_trailing.notify")
+    def test_restores_full_sl_if_market_sell_fails(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.place_stop_loss.side_effect = [
+            {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]},
+            {"code": "0", "data": [{"algoId": "sl_restore", "sCode": "0"}]},
+        ]
+        client.get_last_price.return_value = 50600.0
+        client.cancel_algo_order.return_value = {"code": "0", "data": [{"sCode": "0"}]}
+        client.place_market_sell.side_effect = RuntimeError("market sell rejected")
+
+        result = PartialTPTrailingSkill(client, _make_cfg()).run()
+
+        self.assertEqual(result, "partial_tp_failed")
+        self.assertEqual(
+            client.place_stop_loss.call_args_list,
+            [
+                call("BTC-USDT", "0.02", "49500"),
+                call("BTC-USDT", "0.02", "49500"),
+            ],
+        )
+        client.place_trailing_stop.assert_not_called()
+        self.assertEqual(mock_notify.call_count, 2)
+        self.assertIn("sl_restore", mock_notify.call_args_list[-1].args[1])
+
+    @patch("skills.partial_tp_trailing.notify")
+    def test_restores_remaining_sl_if_trailing_stop_fails(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.place_stop_loss.side_effect = [
+            {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]},
+            {"code": "0", "data": [{"algoId": "sl_remain", "sCode": "0"}]},
+        ]
+        client.get_last_price.return_value = 50600.0
+        client.cancel_algo_order.return_value = {"code": "0", "data": [{"sCode": "0"}]}
+        client.place_market_sell.return_value = {"code": "0", "data": [{"ordId": "m1", "sCode": "0"}]}
+        client.place_trailing_stop.side_effect = RuntimeError("trailing rejected")
+
+        result = PartialTPTrailingSkill(client, _make_cfg()).run()
+
+        self.assertEqual(result, "trailing_failed")
+        client.place_market_sell.assert_called_once_with("BTC-USDT", "0.01")
+        self.assertEqual(
+            client.place_stop_loss.call_args_list,
+            [
+                call("BTC-USDT", "0.02", "49500"),
+                call("BTC-USDT", "0.01", "49500"),
+            ],
+        )
+        self.assertEqual(mock_notify.call_count, 2)
+        self.assertIn("sl_remain", mock_notify.call_args_list[-1].args[1])
+
+    @patch("skills.partial_tp_trailing.notify")
+    def test_alerts_when_both_trailing_and_fallback_sl_fail(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.place_stop_loss.side_effect = [
+            {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]},
+            RuntimeError("fallback SL failed"),
+        ]
+        client.get_last_price.return_value = 50600.0
+        client.cancel_algo_order.return_value = {"code": "0", "data": [{"sCode": "0"}]}
+        client.place_market_sell.return_value = {"code": "0", "data": [{"ordId": "m1", "sCode": "0"}]}
+        client.place_trailing_stop.side_effect = RuntimeError("trailing rejected")
+
+        result = PartialTPTrailingSkill(client, _make_cfg()).run()
+
+        self.assertEqual(result, "trailing_failed")
+        self.assertIn("KHÔNG CÓ SL", mock_notify.call_args_list[-1].args[1])
+
+    @patch("skills.partial_tp_trailing.notify")
+    def test_stop_event_cancels_sl_and_notifies(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]}
+        client.cancel_algo_order.return_value = {"code": "0", "data": [{"sCode": "0"}]}
+        ev = threading.Event()
+        ev.set()
+
+        result = PartialTPTrailingSkill(client, _make_cfg()).run(stop_event=ev)
+
+        self.assertEqual(result, "stopped")
+        client.get_last_price.assert_not_called()
+        client.cancel_algo_order.assert_called_once_with("BTC-USDT", "sl1")
+        self.assertEqual(mock_notify.call_count, 2)
+
+    @patch("skills.partial_tp_trailing.notify")
+    def test_retries_transient_price_error_and_reaches_max_ticks(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]}
+        client.get_last_price.side_effect = [RuntimeError("timeout"), 50100.0]
+
+        result = PartialTPTrailingSkill(client, _make_cfg()).run(max_ticks=2)
+
+        self.assertEqual(result, "max_ticks_reached")
+        self.assertEqual(client.get_last_price.call_count, 2)
+        self.assertEqual(mock_notify.call_count, 1)
+
+    def test_rejects_invalid_config(self) -> None:
+        client = MagicMock()
+        bad_cases = [
+            {"entry_price": 0.0},
+            {"size_base": 0.0},
+            {"sl_pct": 0.0},
+            {"sl_pct": 100.0},
+            {"trigger_pct": 0.0},
+            {"callback_pct": 0.0},
+            {"callback_pct": 100.0},
+            {"partial_pct": 0.0},
+            {"partial_pct": 100.0},
+            {"poll_interval_sec": -1.0},
+            {"partial_pct": float("nan")},
+        ]
+        for bad in bad_cases:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    PartialTPTrailingSkill(client, _make_cfg(**bad)).run()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,12 +3,20 @@ import threading
 import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
 
-from core.config import DEFAULT_ENV_PATH, Config, load_config
+from core.config import DEFAULT_ACTIVE_SKILL, DEFAULT_ENV_PATH, Config, load_config
 from core.notifier import notify
 from core.okx_client import OKXClient
-from skills.sl_to_trailing import SLToTrailingSkill
+from skills.partial_tp_trailing import PartialTPTrailingSkill
+from skills.step_trailing import StepTrailingSkill
 
 MAX_LOG_LINES = 500
+
+SKILL_OPTIONS: list[tuple[str, str]] = [
+    ("partial_tp_trailing", "Chốt lời 1 phần → Trailing Stop (partial_tp_trailing)"),
+    ("step_trailing", "Dời SL bậc thang (step_trailing)"),
+]
+SKILL_LABEL_TO_ID: dict[str, str] = {label: skill_id for skill_id, label in SKILL_OPTIONS}
+SKILL_ID_TO_LABEL: dict[str, str] = {skill_id: label for skill_id, label in SKILL_OPTIONS}
 
 
 def save_env_values(updates: dict[str, str]) -> None:
@@ -64,8 +72,8 @@ class BotDashboard(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("OKX Bot — Bảng điều khiển")
-        self.geometry("580x555")
-        self.minsize(520, 490)
+        self.geometry("620x600")
+        self.minsize(560, 540)
         self.resizable(True, True)
 
         self._closing = False
@@ -104,12 +112,26 @@ class BotDashboard(tk.Tk):
 
     def _build_skills_tab(self) -> None:
         f = self.tab_skills
-        ttk.Label(f, text="Skill: Cắt lỗ → Trailing Stop", font=("Segoe UI", 10, "bold")).grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=4
+        ttk.Label(f, text="Chọn Skill:", font=("Segoe UI", 9, "bold")).grid(
+            row=0, column=0, sticky="w", pady=4, padx=(0, 8)
         )
+        initial_skill = (
+            self.cfg.active_skill if self.cfg.active_skill in SKILL_ID_TO_LABEL else DEFAULT_ACTIVE_SKILL
+        )
+        self.skill_var = tk.StringVar(value=SKILL_ID_TO_LABEL[initial_skill])
+        self.skill_combo = ttk.Combobox(
+            f,
+            textvariable=self.skill_var,
+            values=[label for _, label in SKILL_OPTIONS],
+            state="readonly",
+            width=44,
+        )
+        self.skill_combo.grid(row=0, column=1, columnspan=2, sticky="ew", pady=4)
+        self.skill_combo.bind("<<ComboboxSelected>>", lambda _e: self._sync_skill_fields())
+
         self.demo_var = tk.BooleanVar(value=self.cfg.demo)
         ttk.Checkbutton(f, text="Chế độ Demo (khuyên dùng)", variable=self.demo_var).grid(
-            row=0, column=2, sticky="w", padx=8
+            row=1, column=0, columnspan=3, sticky="w", pady=(0, 6)
         )
 
         fields = [
@@ -117,19 +139,25 @@ class BotDashboard(tk.Tk):
             ("ENTRY_PRICE", "Giá đã mua (USDT)", "" if self.cfg.entry_price == 0 else str(self.cfg.entry_price)),
             ("SIZE_BASE", "Số lượng coin", str(self.cfg.size_base)),
             ("SL_PCT", "Cắt lỗ SL (%)", str(self.cfg.sl_pct)),
+            ("PARTIAL_PCT", "Chốt lời trước (%)", str(self.cfg.partial_pct)),
             ("SL_STEPS", "Dời SL bậc thang (tăng:SL)", self.cfg.sl_steps),
-            ("TRIGGER_PCT", "Ngưỡng tăng bật Trailing (%)", str(self.cfg.trigger_pct)),
+            ("TRIGGER_PCT", "Ngưỡng tăng kích hoạt (%)", str(self.cfg.trigger_pct)),
             ("CALLBACK_PCT", "Độ hồi bán Trailing (%)", str(self.cfg.callback_pct)),
             ("POLL_INTERVAL_SEC", "Chu kỳ kiểm tra giá (giây)", str(self.cfg.poll_interval_sec)),
         ]
         self.vars: dict[str, tk.StringVar] = {}
-        for i, (key, label, val) in enumerate(fields, start=1):
+        self.entries: dict[str, ttk.Entry] = {}
+        for i, (key, label, val) in enumerate(fields, start=2):
             ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=3, padx=(0, 8))
             var = tk.StringVar(value=val)
             self.vars[key] = var
-            ttk.Entry(f, textvariable=var, width=26).grid(row=i, column=1, sticky="w", pady=3)
+            entry = ttk.Entry(f, textvariable=var, width=28)
+            entry.grid(row=i, column=1, columnspan=2, sticky="w", pady=3)
+            self.entries[key] = entry
 
-        next_row = len(fields) + 1
+        self._sync_skill_fields()
+
+        next_row = len(fields) + 2
         btn_frame = ttk.Frame(f)
         btn_frame.grid(row=next_row, column=0, columnspan=3, sticky="w", pady=10)
         self.btn_start = ttk.Button(btn_frame, text="▶ Chạy Skill", command=self._start_skill)
@@ -143,6 +171,15 @@ class BotDashboard(tk.Tk):
         self.log_box.grid(row=next_row + 2, column=0, columnspan=3, sticky="nsew")
         f.columnconfigure(1, weight=1)
         f.rowconfigure(next_row + 2, weight=1)
+
+    def _selected_skill_id(self) -> str:
+        return SKILL_LABEL_TO_ID.get(self.skill_var.get(), DEFAULT_ACTIVE_SKILL)
+
+    def _sync_skill_fields(self) -> None:
+        skill_id = self._selected_skill_id()
+        is_partial = skill_id == "partial_tp_trailing"
+        self.entries["PARTIAL_PCT"].configure(state="normal" if is_partial else "disabled")
+        self.entries["SL_STEPS"].configure(state="disabled" if is_partial else "normal")
 
     def _build_webhook_tab(self) -> None:
         f = self.tab_webhook
@@ -211,7 +248,15 @@ class BotDashboard(tk.Tk):
 
     def _parse_cfg(self) -> Config | None:
         fresh = load_config(DEFAULT_ENV_PATH, override=True)
+        skill_id = self._selected_skill_id()
         try:
+            partial_raw = self.vars["PARTIAL_PCT"].get().strip()
+            if not partial_raw and skill_id != "partial_tp_trailing":
+                partial_raw = "50.0"
+            callback_raw = self.vars["CALLBACK_PCT"].get().strip()
+            trigger_val = float(self.vars["TRIGGER_PCT"].get().strip())
+            if not callback_raw and skill_id == "step_trailing" and trigger_val == 0:
+                callback_raw = "0.0"
             return Config(
                 api_key=fresh.api_key,
                 secret_key=fresh.secret_key,
@@ -221,12 +266,14 @@ class BotDashboard(tk.Tk):
                 entry_price=float(self.vars["ENTRY_PRICE"].get().strip()),
                 size_base=float(self.vars["SIZE_BASE"].get().strip()),
                 sl_pct=float(self.vars["SL_PCT"].get().strip()),
-                trigger_pct=float(self.vars["TRIGGER_PCT"].get().strip()),
-                callback_pct=float(self.vars["CALLBACK_PCT"].get().strip()),
+                trigger_pct=trigger_val,
+                callback_pct=float(callback_raw),
                 poll_interval_sec=float(self.vars["POLL_INTERVAL_SEC"].get().strip()),
                 discord_webhook_url=self.webhook_var.get().strip(),
                 bell_enabled=self.bell_var.get(),
                 sl_steps=self.vars["SL_STEPS"].get().strip(),
+                partial_pct=float(partial_raw),
+                active_skill=skill_id,
             )
         except ValueError:
             messagebox.showerror("Sai định dạng", "Vui lòng chỉ nhập số (dùng dấu chấm '.' cho thập phân).")
@@ -239,10 +286,12 @@ class BotDashboard(tk.Tk):
         save_env_values(
             {
                 "OKX_DEMO": "1" if cfg.demo else "0",
+                "ACTIVE_SKILL": cfg.active_skill,
                 "SYMBOL": cfg.symbol,
                 "ENTRY_PRICE": str(cfg.entry_price),
                 "SIZE_BASE": str(cfg.size_base),
                 "SL_PCT": str(cfg.sl_pct),
+                "PARTIAL_PCT": str(cfg.partial_pct),
                 "SL_STEPS": cfg.sl_steps,
                 "TRIGGER_PCT": str(cfg.trigger_pct),
                 "CALLBACK_PCT": str(cfg.callback_pct),
@@ -251,7 +300,7 @@ class BotDashboard(tk.Tk):
                 "BELL_ENABLED": "1" if cfg.bell_enabled else "0",
             }
         )
-        logging.info("Đã lưu thông số skill vào .env")
+        logging.info("Đã lưu thông số skill (%s) vào .env", cfg.active_skill)
 
     def _save_webhook(self) -> None:
         save_env_values(
@@ -307,15 +356,23 @@ class BotDashboard(tk.Tk):
         self._stop_event.clear()
         self.btn_start.configure(state="disabled")
         self.btn_stop.configure(state="normal")
+        self.skill_combo.configure(state="disabled")
         self._worker = threading.Thread(target=self._run_worker, args=(cfg,), daemon=True)
         self._worker.start()
+
+    def _build_skill(self, client: OKXClient, cfg: Config):
+        if cfg.active_skill == "partial_tp_trailing":
+            return PartialTPTrailingSkill(client, cfg)
+        if cfg.active_skill == "step_trailing":
+            return StepTrailingSkill(client, cfg)
+        raise ValueError(f"Skill không hợp lệ: {cfg.active_skill}")
 
     def _run_worker(self, cfg: Config) -> None:
         client = OKXClient(cfg.api_key, cfg.secret_key, cfg.passphrase, demo=cfg.demo)
         try:
-            skill = SLToTrailingSkill(client, cfg)
+            skill = self._build_skill(client, cfg)
             result = skill.run(stop_event=self._stop_event)
-            logging.info("Hoàn tất skill | trạng thái=%s", result)
+            logging.info("Hoàn tất skill [%s] | trạng thái=%s", skill.name, result)
         except Exception as exc:
             logging.error("Lỗi khi chạy skill: %s", exc)
         finally:
@@ -329,6 +386,7 @@ class BotDashboard(tk.Tk):
     def _reset_buttons(self) -> None:
         self.btn_start.configure(state="normal")
         self.btn_stop.configure(state="disabled")
+        self.skill_combo.configure(state="readonly")
 
 
 if __name__ == "__main__":

@@ -1,9 +1,11 @@
 # OKX Bot
 
-Bot giao dịch OKX **tối giản, ưu tiên tốc độ & hiệu suất**, đi kèm bảng điều khiển nhẹ (`tkinter`) và cảnh báo **Chuông + Discord Webhook**.
+Bot giao dịch OKX **tối giản, ưu tiên tốc độ & hiệu suất** (chỉ 1 thư viện ngoài: `httpx`), đi kèm bảng điều khiển nhẹ (`tkinter`) và cảnh báo **Chuông + Discord Webhook**.
 
 - **Chế độ mặc định:** `DEMO` (`x-simulated-trading: 1`) — an toàn tuyệt đối.
-- **Skill duy nhất hiện tại:** `sl_to_trailing` (Mới mua → đặt `SL` cố định → khi giá tăng đạt `+TRIGGER_PCT%` → tự hủy `SL` và chuyển sang `Trailing stop`).
+- **2 Skill độc lập tích hợp sẵn:**
+  1. **`partial_tp_trailing` (Chốt lời 1 phần → Trailing Stop):** Đặt `SL` cố định ban đầu → khi giá tăng đạt `+TRIGGER_PCT%`, tự hủy `SL`, bán chốt lời Market `PARTIAL_PCT%` (mặc định `50%`), và đặt `Trailing Stop` (`CALLBACK_PCT%`) cho phần coin còn lại.
+  2. **`step_trailing` (Dời SL bậc thang):** Đặt `SL` cố định ban đầu → tự động dời `SL` lên từng bậc theo `SL_STEPS` (mặc định `1.0:0.2,2.0:1.0,4.0:2.5`) để tránh bị rung nhẹ quét sớm; tùy chọn chuyển sang `Trailing Stop` khi đạt `+TRIGGER_PCT%` (đặt `TRIGGER_PCT=0` để chỉ dời `SL` bậc thang thuần túy).
 
 ---
 
@@ -12,20 +14,23 @@ Bot giao dịch OKX **tối giản, ưu tiên tốc độ & hiệu suất**, đi
 ```text
 okx-bot/
 ├── core/
-│   ├── config.py           # Đọc .env thuần stdlib (không phụ thuộc CWD)
-│   ├── notifier.py         # Chuông Windows + Discord Webhook
-│   └── okx_client.py       # REST client OKX v5 (httpx keep-alive, check sCode)
+│   ├── config.py                   # Đọc .env thuần stdlib (không phụ thuộc CWD)
+│   ├── notifier.py                 # Chuông Windows + Discord Webhook
+│   └── okx_client.py               # REST client OKX v5 (httpx keep-alive, check sCode)
 ├── skills/
-│   └── sl_to_trailing.py   # Skill: SL -> +trigger% -> Trailing Stop
+│   ├── partial_tp_trailing.py      # Skill 1: SL -> chốt lời 1 phần -> Trailing phần còn lại
+│   └── step_trailing.py            # Skill 2: Dời SL theo bậc thang (SL_STEPS)
 ├── tests/
-│   └── sl_to_trailing_test.py
+│   ├── okx_client_test.py
+│   ├── partial_tp_trailing_test.py
+│   └── step_trailing_test.py
 ├── .env.example
 ├── .gitignore
-├── gui.py                  # Bảng điều khiển (Skills + Webhook)
+├── gui.py                          # Bảng điều khiển (Skills + Webhook + API)
 ├── LICENSE
 ├── README.md
-├── requirements.txt        # Chỉ 1 thư viện ngoài: httpx
-└── run.bat                 # Bấm đúp để chạy ngay
+├── requirements.txt                # Chỉ 1 thư viện ngoài: httpx
+└── run.bat                         # Bấm đúp để chạy ngay
 ```
 
 ---
@@ -50,28 +55,30 @@ okx-bot/
 3. Mặc định **âm thanh chuông đang TẮT** (`BELL_ENABLED=0`) — nếu muốn nghe tiếng bíp trên Windows thì tích **`Bật âm thanh chuông`**.
 4. Bấm **`🔔 Test thông báo`** để kiểm tra.
 
-### Bước 4: Cấu hình & chạy Skill (Tab `Skills`)
-Đảm bảo ví Spot trên OKX đang **giữ sẵn số coin >= `Số lượng coin`**, sau đó điền:
+### Bước 4: Chọn Skill, cấu hình & chạy (Tab `Skills`)
+Đảm bảo ví Spot trên OKX đang **giữ sẵn số coin >= `Số lượng coin`**, chọn 1 trong 2 skill ở mục **`Chọn Skill`**, rồi điền:
 
 | Ô trên giao diện | Biến `.env` | Ý nghĩa & gợi ý |
 | :--- | :--- | :--- |
+| **Chọn Skill** | `ACTIVE_SKILL` | `partial_tp_trailing` hoặc `step_trailing` |
 | **Cặp giao dịch** | `SYMBOL` | VD: `BTC-USDT`, `ETH-USDT`, `SOL-USDT` |
 | **Giá đã mua (USDT)** | `ENTRY_PRICE` | Để trống mặc định — nhập đúng giá bạn đã mua |
 | **Số lượng coin** | `SIZE_BASE` | Số coin muốn bot bảo vệ & bán (vd `0.02`) |
 | **Cắt lỗ SL (%)** | `SL_PCT` | Giảm bao nhiêu `%` so với giá mua thì tự cắt lỗ (vd `1.0`) |
-| **Ngưỡng tăng bật Trailing (%)** | `TRIGGER_PCT` | Tăng bao nhiêu `%` thì hủy `SL` & chuyển sang `Trailing Stop` (vd `1.0`) |
+| **Chốt lời trước (%)** | `PARTIAL_PCT` | *(Skill 1)* Phần trăm coin bán chốt lời Market khi đạt ngưỡng (mặc định **`50.0`**) |
+| **Dời SL bậc thang (tăng:SL)** | `SL_STEPS` | *(Skill 2)* Các bậc dời SL, vd **`1.0:0.2,2.0:1.0,4.0:2.5`** (tăng +1% dời SL lên +0.2%, +2% dời lên +1%, +4% dời lên +2.5%) |
+| **Ngưỡng tăng kích hoạt (%)** | `TRIGGER_PCT` | *(Skill 1)* Ngưỡng chốt lời & bật Trailing; *(Skill 2)* ngưỡng chuyển sang Trailing (`0` = chỉ dời SL bậc thang) |
 | **Độ hồi bán Trailing (%)** | `CALLBACK_PCT` | Tụt bao nhiêu `%` từ đỉnh thì tự bán chốt lời (mặc định **`0.8`**) |
 | **Chu kỳ kiểm tra giá (giây)** | `POLL_INTERVAL_SEC` | Bao nhiêu giây bot hỏi giá OKX 1 lần (vd `1.0`) |
 
-> **Mẹo an toàn:** Giữ **`CALLBACK_PCT ≤ TRIGGER_PCT`** (vd `0.8%` vs `1.0%`) để nếu giá vừa chạm ngưỡng rồi tụt ngay, bot vẫn bán quanh điểm hòa vốn / lãi nhẹ.
+> **Cơ chế an toàn (Fallback):**
+> - Ở **`partial_tp_trailing`**: nếu bán chốt lời lỗi sau khi đã hủy `SL`, bot tự đặt lại `SL` cho toàn bộ vị thế; nếu đặt `Trailing Stop` lỗi sau khi đã bán chốt lời 1 phần, bot tự đặt lại `SL` cho **phần coin còn lại** và gửi cảnh báo Discord ngay.
+> - Ở **`step_trailing`**: nếu dời `SL` sang bậc mới hoặc chuyển sang `Trailing Stop` lỗi, bot tự khôi phục `SL` ở bậc hiện tại và gửi cảnh báo Discord.
 
-Bấm **`▶ Chạy Skill`** → bot sẽ:
-1. Đặt ngay lệnh **`SL`** cố định trên OKX & gửi thông báo Discord.
-2. **Nếu giá giảm chạm `SL`:** bot tự kiểm tra trạng thái lệnh trên OKX — khi `SL` đã khớp/hủy, bot báo Discord & tự dừng.
-3. **Nếu giá tăng đạt `+TRIGGER_PCT%`:** bot tự hủy `SL`, đặt **`Trailing Stop`**, và gửi thông báo Discord.
+Bấm **`▶ Chạy Skill`** → bot sẽ đặt ngay lệnh **`SL`** ban đầu trên OKX, theo dõi giá tự động và gửi thông báo về Discord khi khớp `SL`, dời bậc, chốt lời hoặc bật `Trailing Stop`.
 
 ### Bước 5: Dừng bot
-- Bấm nút **`■ Dừng`** hoặc đóng cửa sổ (**`X`**) → bot tự động **hủy lệnh `SL` đang đặt** và **bắn thông báo về Discord Webhook**.
+- Bấm nút **`■ Dừng`** hoặc đóng cửa sổ (**`X`**) → bot tự động **hủy lệnh `SL` mới nhất đang đặt** và **bắn thông báo về Discord Webhook**.
 
 ### Lỗi thường gặp
 - **`code=50123` (`does not have trading permission for the Crypto`):** API Key chưa thêm đủ coin trong mục **`Crypto`** (vd thiếu `BTC` hoặc `USDT`). Vào OKX → sửa API Key → thêm coin rồi lưu lại.

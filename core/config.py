@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+DEFAULT_ACTIVE_SKILL = "partial_tp_trailing"
+DEFAULT_SL_STEPS = "1.0:0.2,2.0:1.0,4.0:2.5"
 
 
 def _load_dotenv(env_path: Path, override: bool = False) -> None:
@@ -34,7 +36,9 @@ class Config:
     poll_interval_sec: float
     discord_webhook_url: str = ""
     bell_enabled: bool = False
-    sl_steps: str = ""
+    sl_steps: str = DEFAULT_SL_STEPS
+    partial_pct: float = 50.0
+    active_skill: str = DEFAULT_ACTIVE_SKILL
 
 
 def load_config(env_file: str | Path | None = None, override: bool = False) -> Config:
@@ -54,5 +58,7 @@ def load_config(env_file: str | Path | None = None, override: bool = False) -> C
         poll_interval_sec=float(os.environ.get("POLL_INTERVAL_SEC", "1.0")),
         discord_webhook_url=os.environ.get("DISCORD_WEBHOOK_URL", ""),
         bell_enabled=os.environ.get("BELL_ENABLED", "0") == "1",
-        sl_steps=os.environ.get("SL_STEPS", "").strip(),
+        sl_steps=os.environ.get("SL_STEPS", DEFAULT_SL_STEPS).strip(),
+        partial_pct=float(os.environ.get("PARTIAL_PCT", "50.0") or "50.0"),
+        active_skill=os.environ.get("ACTIVE_SKILL", DEFAULT_ACTIVE_SKILL).strip() or DEFAULT_ACTIVE_SKILL,
     )

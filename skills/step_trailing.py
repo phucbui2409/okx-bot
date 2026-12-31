@@ -11,6 +11,8 @@ from core.okx_client import OKXClient
 
 log = logging.getLogger(__name__)
 
+DEFAULT_SL_STEPS = "1.0:0.2,2.0:1.0,4.0:2.5"
+
 
 def _fmt_num(value: float, max_decimals: int = 8) -> str:
     d = Decimal(f"{value:.{max_decimals}f}").normalize()
@@ -78,10 +80,10 @@ def parse_sl_steps(raw: str, initial_sl_pct: float) -> list[SLStep]:
     return steps
 
 
-class SLToTrailingSkill:
-    """Place fixed SL, optionally step SL upward via SL_STEPS, and switch to Trailing Stop."""
+class StepTrailingSkill:
+    """Place fixed SL, step SL upward along SL_STEPS, and optionally switch to Trailing Stop."""
 
-    name = "sl_to_trailing"
+    name = "step_trailing"
 
     def __init__(self, client: OKXClient, cfg: Config) -> None:
         self.client = client
@@ -89,6 +91,16 @@ class SLToTrailingSkill:
 
     def _validate(self) -> list[SLStep]:
         cfg = self.cfg
+        numeric_fields = (
+            cfg.entry_price,
+            cfg.size_base,
+            cfg.sl_pct,
+            cfg.trigger_pct,
+            cfg.callback_pct,
+            cfg.poll_interval_sec,
+        )
+        if not all(math.isfinite(v) for v in numeric_fields):
+            raise ValueError("Các tham số số phải là giá trị hữu hạn hợp lệ")
         if cfg.entry_price <= 0 or cfg.size_base <= 0:
             raise ValueError("ENTRY_PRICE và SIZE_BASE phải > 0")
         if not (0 < cfg.sl_pct < 100):
@@ -97,11 +109,13 @@ class SLToTrailingSkill:
             raise ValueError("POLL_INTERVAL_SEC phải >= 0")
 
         steps = parse_sl_steps(cfg.sl_steps, cfg.sl_pct)
+        if not steps:
+            raise ValueError(
+                f"SL_STEPS không được để trống cho skill step_trailing (vd: {DEFAULT_SL_STEPS})"
+            )
 
         if cfg.trigger_pct < 0:
             raise ValueError("TRIGGER_PCT phải >= 0")
-        if cfg.trigger_pct == 0 and not steps:
-            raise ValueError("TRIGGER_PCT phải > 0 khi không cấu hình SL_STEPS")
         if cfg.trigger_pct > 0 and not (0 < cfg.callback_pct < 100):
             raise ValueError("CALLBACK_PCT phải nằm trong khoảng (0, 100)")
         return steps
@@ -137,14 +151,14 @@ class SLToTrailingSkill:
         callback_ratio = _fmt_num(cfg.callback_pct / 100.0, max_decimals=4) if trigger_price is not None else ""
 
         log.info(
-            "Start %s | %s entry=%s sl=%s trigger=%s callback=%s%% steps=%s",
+            "Start %s | %s entry=%s sl=%s steps=%s trigger=%s callback=%s%%",
             self.name,
             cfg.symbol,
             _fmt_num(cfg.entry_price),
             current_sl_str,
+            cfg.sl_steps,
             _fmt_num(trigger_price) if trigger_price is not None else "off",
             _fmt_num(cfg.callback_pct) if trigger_price is not None else "off",
-            cfg.sl_steps or "off",
         )
 
         sl_resp = self.client.place_stop_loss(cfg.symbol, sz, current_sl_str)
