@@ -5,7 +5,7 @@ Bot giao dịch OKX **tối giản, ưu tiên tốc độ & hiệu suất** (ch�
 - **Chế độ mặc định:** `DEMO` (`x-simulated-trading: 1`) — an toàn tuyệt đối.
 - **3 Skill tích hợp sẵn:**
   1. **`partial_tp_trailing` (Chốt lời 1 phần → Trailing Stop):** Đặt `SL` cố định ban đầu → khi giá tăng đạt `+TRIGGER_PCT%`, tự hủy `SL`, bán chốt lời Market `PARTIAL_PCT%` (mặc định `50%`), và đặt `Trailing Stop` (`CALLBACK_PCT%`) cho phần coin còn lại.
-  2. **`step_trailing` (Dời SL bậc thang):** Đặt `SL` cố định ban đầu → tự động dời `SL` lên từng bậc theo `SL_STEPS` (mặc định `1.0:0.2,2.0:1.0,4.0:2.5`) để tránh bị rung nhẹ quét sớm; tùy chọn chuyển sang `Trailing Stop` khi đạt `+TRIGGER_PCT%` (đặt `TRIGGER_PCT=0` để chỉ dời `SL` bậc thang thuần túy).
+  2. **`step_trailing` (Dời SL bậc thang — mặc định):** Đặt `SL` cố định ban đầu → tự động dời `SL` lên từng bậc theo `SL_STEPS` (mặc định `1.0:0.25,2.0:1.0,3.5:2.2`) để tránh bị rung nhẹ quét sớm; tùy chọn chuyển sang `Trailing Stop` khi đạt `+TRIGGER_PCT%` (mặc định `4.0%`, hoặc đặt `TRIGGER_PCT=0` để chỉ dời `SL` bậc thang thuần túy).
   3. **`dca_entry` (Mua chia vốn DCA — tùy chọn, dùng chung cho cả 2 skill trên):** Tích **`Bật mua chia vốn (DCA)`** để tự chia vốn `DCA_TOTAL_USDT` theo `DCA_RATIOS` (mặc định `50,50`) và mua Market từng nhịp khi giá giảm `DCA_DROP_PCT%` (mặc định `0.8%`), sau đó tự lấy kết quả khớp thực tế (`avgPx`, `accFillSz`, phí) để tính **giá mua trung bình thật** và **tổng số coin thực nhận** bàn giao trực tiếp sang skill bán đang chọn.
 
 ---
@@ -64,7 +64,7 @@ okx-bot/
 
 | Ô trên giao diện | Biến `.env` | Ý nghĩa & gợi ý |
 | :--- | :--- | :--- |
-| **Chọn Skill** | `ACTIVE_SKILL` | `partial_tp_trailing` hoặc `step_trailing` |
+| **Chọn Skill** | `ACTIVE_SKILL` | `step_trailing` (mặc định) hoặc `partial_tp_trailing` |
 | **Bật mua chia vốn (DCA)** | `DCA_ENABLED` | Tắt mặc định (`0`); bật (`1`) để chạy `dca_entry` mua chia vốn trước rồi tự bàn giao sang skill bán |
 | **Tổng vốn DCA (USDT)** | `DCA_TOTAL_USDT` | *(Khi bật DCA)* Tổng số USDT chia mua các nhịp |
 | **Tỷ lệ chia (%)** | `DCA_RATIOS` | *(Khi bật DCA)* Tỷ lệ từng nhịp, tổng 100% (mặc định **`50,50`**) |
@@ -74,8 +74,8 @@ okx-bot/
 | **Số lượng coin** | `SIZE_BASE` | Số coin muốn bot bảo vệ & bán (vd `0.02`) |
 | **Cắt lỗ SL (%)** | `SL_PCT` | Giảm bao nhiêu `%` so với giá mua thì tự cắt lỗ (vd `1.0`) |
 | **Chốt lời trước (%)** | `PARTIAL_PCT` | *(Skill 1)* Phần trăm coin bán chốt lời Market khi đạt ngưỡng (mặc định **`50.0`**) |
-| **Dời SL bậc thang (tăng:SL)** | `SL_STEPS` | *(Skill 2)* Các bậc dời SL, vd **`1.0:0.2,2.0:1.0,4.0:2.5`** (tăng +1% dời SL lên +0.2%, +2% dời lên +1%, +4% dời lên +2.5%) |
-| **Ngưỡng tăng kích hoạt (%)** | `TRIGGER_PCT` | *(Skill 1)* Ngưỡng chốt lời & bật Trailing (mặc định **`1.5`**); *(Skill 2)* ngưỡng chuyển sang Trailing (`0` = chỉ dời SL bậc thang) |
+| **Dời SL bậc thang (tăng:SL)** | `SL_STEPS` | *(Skill 2)* Các bậc dời SL, mặc định **`1.0:0.25,2.0:1.0,3.5:2.2`** (tăng +1% dời SL lên +0.25%, +2% dời lên +1%, +3.5% dời lên +2.2%) |
+| **Ngưỡng tăng kích hoạt (%)** | `TRIGGER_PCT` | *(Skill 2)* Ngưỡng chuyển sang Trailing Stop sau các bậc SL (mặc định **`4.0`**, đặt `0` để chỉ dời SL bậc thang); *(Skill 1)* ngưỡng chốt lời 1 phần & bật Trailing |
 | **Độ hồi bán Trailing (%)** | `CALLBACK_PCT` | Tụt bao nhiêu `%` từ đỉnh thì tự bán chốt lời (mặc định **`0.8`**) |
 | **Chu kỳ kiểm tra giá (giây)** | `POLL_INTERVAL_SEC` | Bao nhiêu giây bot hỏi giá OKX 1 lần (vd `1.0`) |
 

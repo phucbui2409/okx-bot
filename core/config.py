@@ -3,11 +3,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
-DEFAULT_ACTIVE_SKILL = "partial_tp_trailing"
-DEFAULT_SL_STEPS = "1.0:0.2,2.0:1.0,4.0:2.5"
+DEFAULT_ACTIVE_SKILL = "step_trailing"
+DEFAULT_SL_STEPS = "1.0:0.25,2.0:1.0,3.5:2.2"
 DEFAULT_DCA_RATIOS = "50,50"
 DEFAULT_DCA_DROP_PCT = 0.8
-DEFAULT_TRIGGER_PCT = 1.5
+DEFAULT_TRIGGER_PCT = 4.0
 DEFAULT_CALLBACK_PCT = 0.8
 
 
