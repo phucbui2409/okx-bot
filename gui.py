@@ -64,8 +64,8 @@ class BotDashboard(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("OKX Bot — Bảng điều khiển")
-        self.geometry("580x520")
-        self.minsize(520, 460)
+        self.geometry("580x555")
+        self.minsize(520, 490)
         self.resizable(True, True)
 
         self._closing = False
@@ -117,6 +117,7 @@ class BotDashboard(tk.Tk):
             ("ENTRY_PRICE", "Giá đã mua (USDT)", "" if self.cfg.entry_price == 0 else str(self.cfg.entry_price)),
             ("SIZE_BASE", "Số lượng coin", str(self.cfg.size_base)),
             ("SL_PCT", "Cắt lỗ SL (%)", str(self.cfg.sl_pct)),
+            ("SL_STEPS", "Dời SL bậc thang (tăng:SL)", self.cfg.sl_steps),
             ("TRIGGER_PCT", "Ngưỡng tăng bật Trailing (%)", str(self.cfg.trigger_pct)),
             ("CALLBACK_PCT", "Độ hồi bán Trailing (%)", str(self.cfg.callback_pct)),
             ("POLL_INTERVAL_SEC", "Chu kỳ kiểm tra giá (giây)", str(self.cfg.poll_interval_sec)),
@@ -126,21 +127,22 @@ class BotDashboard(tk.Tk):
             ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=3, padx=(0, 8))
             var = tk.StringVar(value=val)
             self.vars[key] = var
-            ttk.Entry(f, textvariable=var, width=22).grid(row=i, column=1, sticky="w", pady=3)
+            ttk.Entry(f, textvariable=var, width=26).grid(row=i, column=1, sticky="w", pady=3)
 
+        next_row = len(fields) + 1
         btn_frame = ttk.Frame(f)
-        btn_frame.grid(row=8, column=0, columnspan=3, sticky="w", pady=10)
+        btn_frame.grid(row=next_row, column=0, columnspan=3, sticky="w", pady=10)
         self.btn_start = ttk.Button(btn_frame, text="▶ Chạy Skill", command=self._start_skill)
         self.btn_start.pack(side="left", padx=(0, 8))
         self.btn_stop = ttk.Button(btn_frame, text="■ Dừng", command=self._stop_skill, state="disabled")
         self.btn_stop.pack(side="left", padx=(0, 8))
         ttk.Button(btn_frame, text="💾 Lưu thông số", command=self._save_skill_cfg).pack(side="left")
 
-        ttk.Label(f, text="Nhật ký hoạt động:").grid(row=9, column=0, columnspan=3, sticky="w", pady=(6, 2))
+        ttk.Label(f, text="Nhật ký hoạt động:").grid(row=next_row + 1, column=0, columnspan=3, sticky="w", pady=(6, 2))
         self.log_box = scrolledtext.ScrolledText(f, height=9, width=60, state="disabled", font=("Consolas", 9))
-        self.log_box.grid(row=10, column=0, columnspan=3, sticky="nsew")
+        self.log_box.grid(row=next_row + 2, column=0, columnspan=3, sticky="nsew")
         f.columnconfigure(1, weight=1)
-        f.rowconfigure(10, weight=1)
+        f.rowconfigure(next_row + 2, weight=1)
 
     def _build_webhook_tab(self) -> None:
         f = self.tab_webhook
@@ -224,6 +226,7 @@ class BotDashboard(tk.Tk):
                 poll_interval_sec=float(self.vars["POLL_INTERVAL_SEC"].get().strip()),
                 discord_webhook_url=self.webhook_var.get().strip(),
                 bell_enabled=self.bell_var.get(),
+                sl_steps=self.vars["SL_STEPS"].get().strip(),
             )
         except ValueError:
             messagebox.showerror("Sai định dạng", "Vui lòng chỉ nhập số (dùng dấu chấm '.' cho thập phân).")
@@ -240,6 +243,7 @@ class BotDashboard(tk.Tk):
                 "ENTRY_PRICE": str(cfg.entry_price),
                 "SIZE_BASE": str(cfg.size_base),
                 "SL_PCT": str(cfg.sl_pct),
+                "SL_STEPS": cfg.sl_steps,
                 "TRIGGER_PCT": str(cfg.trigger_pct),
                 "CALLBACK_PCT": str(cfg.callback_pct),
                 "POLL_INTERVAL_SEC": str(cfg.poll_interval_sec),
