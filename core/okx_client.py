@@ -12,11 +12,24 @@ class OKXClient:
     """Minimal, keep-alive OKX v5 REST client."""
 
     BASE_URL = "https://www.okx.com"
+    _ERROR_HINTS: dict[str, str] = {
+        "50101": "API Key không khớp môi trường Demo/Live (kiểm tra lại Chế độ Demo / OKX_DEMO).",
+        "50105": "Sai Passphrase (kiểm tra lại OKX_PASSPHRASE trong .env).",
+        "50110": "IP hiện tại chưa nằm trong IP whitelist của API Key trên OKX.",
+        "50111": "OKX_API_KEY không hợp lệ.",
+        "50113": "Sai chữ ký HMAC (kiểm tra lại OKX_SECRET_KEY trong .env).",
+        "50119": "API Key không tồn tại hoặc không khớp môi trường Demo/Live.",
+        "50120": "API Key chưa có quyền Trade (vào OKX → API → Edit Key → bật quyền Trade).",
+        "50123": (
+            "API Key chưa có quyền giao dịch Crypto "
+            "(vào OKX → Demo/Live → API → Edit Key → bật quyền Trade cho Crypto / All markets)."
+        ),
+    }
 
     def __init__(self, api_key: str, secret_key: str, passphrase: str, demo: bool = True) -> None:
-        self.api_key = api_key
-        self.secret_key = secret_key
-        self.passphrase = passphrase
+        self.api_key = api_key.strip()
+        self.secret_key = secret_key.strip()
+        self.passphrase = passphrase.strip()
         self.demo = demo
         self._client = httpx.Client(base_url=self.BASE_URL, timeout=5.0)
 
@@ -44,10 +57,15 @@ class OKXClient:
             headers["x-simulated-trading"] = "1"
         return headers
 
-    @staticmethod
-    def _ensure_ok(data: dict[str, Any], action: str, check_item_code: bool = False) -> dict[str, Any]:
-        if data.get("code") != "0":
-            raise RuntimeError(f"OKX {action} failed: {data.get('msg')} | data={data.get('data')}")
+    @classmethod
+    def _ensure_ok(cls, data: dict[str, Any], action: str, check_item_code: bool = False) -> dict[str, Any]:
+        code = str(data.get("code", ""))
+        if code != "0":
+            hint = cls._ERROR_HINTS.get(code)
+            suffix = f" | Gợi ý: {hint}" if hint else ""
+            raise RuntimeError(
+                f"OKX {action} failed (code={code}): {data.get('msg')} | data={data.get('data')}{suffix}"
+            )
         items = data.get("data")
         if not items:
             raise RuntimeError(f"OKX {action} returned empty data: {data}")
@@ -55,18 +73,38 @@ class OKXClient:
             raise RuntimeError(f"OKX {action} rejected: {items[0].get('sMsg')} (sCode={items[0].get('sCode')})")
         return data
 
+    @classmethod
+    def _handle_response(cls, resp: httpx.Response, action: str, check_item_code: bool = False) -> dict[str, Any]:
+        data: Any = None
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+
+        if resp.is_error:
+            if isinstance(data, dict) and ("code" in data or "msg" in data):
+                code = str(data.get("code", ""))
+                msg = data.get("msg", "")
+                hint = cls._ERROR_HINTS.get(code)
+                suffix = f" | Gợi ý: {hint}" if hint else ""
+                raise RuntimeError(f"OKX {action} failed (HTTP {resp.status_code}, code={code}): {msg}{suffix}")
+            resp.raise_for_status()
+
+        if not isinstance(data, dict):
+            raise RuntimeError(f"OKX {action} returned non-JSON response (HTTP {resp.status_code})")
+
+        return cls._ensure_ok(data, action, check_item_code=check_item_code)
+
     def _post(self, path: str, payload: Any, action: str) -> dict[str, Any]:
-        body = json.dumps(payload)
-        resp = self._client.post(path, content=body, headers=self._headers("POST", path, body))
-        resp.raise_for_status()
-        return self._ensure_ok(resp.json(), action, check_item_code=True)
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        resp = self._client.post(path, content=body.encode("utf-8"), headers=self._headers("POST", path, body))
+        return self._handle_response(resp, action, check_item_code=True)
 
     def get_last_price(self, inst_id: str) -> float:
         path = f"/api/v5/market/ticker?instId={inst_id}"
         headers = {"x-simulated-trading": "1"} if self.demo else {}
         resp = self._client.get(path, headers=headers)
-        resp.raise_for_status()
-        data = self._ensure_ok(resp.json(), "get_last_price")
+        data = self._handle_response(resp, "get_last_price")
         return float(data["data"][0]["last"])
 
     def place_stop_loss(self, inst_id: str, sz: str, sl_trigger_px: str) -> dict[str, Any]:
