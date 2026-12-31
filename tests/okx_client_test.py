@@ -195,7 +195,10 @@ class TestOKXClient(unittest.TestCase):
                 return httpx.Response(
                     200,
                     request=req,
-                    json={"code": "0", "data": [{"instId": "BTC-USDT", "tickSz": "0.1", "lotSz": "0.00001"}]},
+                    json={
+                        "code": "0",
+                        "data": [{"instId": "BTC-USDT", "tickSz": "0.1", "lotSz": "0.00001", "minSz": "0.0001"}],
+                    },
                 )
 
             mock_get = MagicMock(side_effect=fake_get)
@@ -204,7 +207,7 @@ class TestOKXClient(unittest.TestCase):
             f1 = client.get_instrument_filters("BTC-USDT")
             f2 = client.get_instrument_filters("BTC-USDT")
 
-            self.assertEqual(f1, {"tickSz": "0.1", "lotSz": "0.00001"})
+            self.assertEqual(f1, {"tickSz": "0.1", "lotSz": "0.00001", "minSz": "0.0001"})
             self.assertEqual(f2, f1)
             mock_get.assert_called_once_with(
                 "/api/v5/public/instruments?instType=SPOT&instId=BTC-USDT",

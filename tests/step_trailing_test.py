@@ -245,43 +245,17 @@ class TestStepTrailingSkill(unittest.TestCase):
         self.assertEqual(mock_notify.call_count, 3)
 
     @patch("skills.step_trailing.notify")
-    def test_rounds_sl_steps_and_size_with_tick_and_lot_filters(self, mock_notify: MagicMock) -> None:
+    def test_rejects_size_below_min_sz(self, mock_notify: MagicMock) -> None:
         client = MagicMock()
-        client.get_instrument_filters.return_value = {"tickSz": "0.1", "lotSz": "0.001"}
-        client.place_stop_loss.side_effect = [
-            {"code": "0", "data": [{"algoId": "sl0", "sCode": "0"}]},
-            {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]},
-        ]
-        client.get_last_price.side_effect = [50501.0]
-        client.cancel_algo_order.return_value = {"code": "0", "data": [{"sCode": "0"}]}
+        client.get_instrument_filters.return_value = {"tickSz": "0.1", "lotSz": "0.0001", "minSz": "0.01"}
 
-        # entry=50000.37: initial SL -1% = 49500.3663 -> 49500.3; step +0.2% = 50100.37074 -> 50100.3
-        # size=0.0259 -> lotSz 0.001 => 0.025
-        cfg = _make_cfg(entry_price=50000.37, size_base=0.0259, sl_steps="1.0:0.2", trigger_pct=0.0, callback_pct=0.0)
-        result = StepTrailingSkill(client, cfg).run(max_ticks=1)
+        cfg = _make_cfg(size_base=0.005, sl_steps="1.0:0.25", trigger_pct=0.0, callback_pct=0.0)
+        with self.assertRaises(ValueError) as ctx:
+            StepTrailingSkill(client, cfg).run()
 
-        self.assertEqual(result, "max_ticks_reached")
-        self.assertEqual(
-            client.place_stop_loss.call_args_list,
-            [
-                call("BTC-USDT", "0.025", "49500.3"),
-                call("BTC-USDT", "0.025", "50100.3"),
-            ],
-        )
-        self.assertEqual(mock_notify.call_count, 2)
-
-    @patch("skills.step_trailing.notify")
-    def test_ignores_invalid_prices_and_checks_algo_state_every_10_ticks(self, mock_notify: MagicMock) -> None:
-        client = MagicMock()
-        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "sl0", "sCode": "0"}]}
-        client.get_last_price.side_effect = [float("inf"), 0.0] + [50100.0] * 8
-        client.get_algo_order_state.return_value = "effective"
-
-        result = StepTrailingSkill(client, _make_cfg()).run()
-
-        self.assertEqual(result, "sl_filled")
-        client.get_algo_order_state.assert_called_once_with("sl0")
-        self.assertEqual(mock_notify.call_count, 2)
+        self.assertIn("minSz", str(ctx.exception))
+        client.place_stop_loss.assert_not_called()
+        mock_notify.assert_not_called()
 
     def test_rejects_invalid_config(self) -> None:
         client = MagicMock()

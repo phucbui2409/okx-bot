@@ -178,6 +178,39 @@ class TestDCAEntrySkill(unittest.TestCase):
         self.assertIn("bàn giao ngay", mock_notify.call_args_list[-1].args[1])
 
     @patch("skills.dca_entry.notify")
+    def test_early_handoff_uses_first_sl_step_when_step_trailing_and_trigger_pct_zero(
+        self, mock_notify: MagicMock
+    ) -> None:
+        client = MagicMock()
+        # Nhịp 1 mua 500 USDT @ 50000; TRIGGER_PCT=0 với step_trailing + SL_STEPS bậc đầu +1.0% => 50500
+        # Tick 2 giá 50400 chưa chạm -> Tick 3 giá 50500 kích hoạt bàn giao sớm, không bị kẹt chờ vô hạn
+        client.get_last_price.side_effect = [50000.0, 50400.0, 50500.0]
+        client.place_market_buy.return_value = {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]}
+
+        cfg = _make_cfg(
+            active_skill="step_trailing",
+            sl_steps="1.0:0.25,2.0:1.0,3.5:2.2",
+            dca_total_usdt=1000.0,
+            dca_ratios="50,50",
+            dca_drop_pct=0.8,
+            trigger_pct=0.0,
+            callback_pct=0.0,
+        )
+        res = DCAEntrySkill(client, cfg).run()
+
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(res.filled_orders, 1)
+        self.assertEqual(res.total_orders, 2)
+        self.assertEqual(res.total_quote_spent, 500.0)
+        self.assertEqual(res.total_base_size, 0.01)
+        self.assertEqual(res.avg_entry_price, 50000.0)
+        client.place_market_buy.assert_called_once_with("BTC-USDT", "500")
+        self.assertEqual(mock_notify.call_count, 2)
+        handoff_msg = mock_notify.call_args_list[-1].args[1]
+        self.assertIn("+1%", handoff_msg)
+        self.assertIn("bàn giao ngay", handoff_msg)
+
+    @patch("skills.dca_entry.notify")
     def test_stop_event_before_first_buy(self, mock_notify: MagicMock) -> None:
         client = MagicMock()
         ev = threading.Event()

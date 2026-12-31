@@ -225,6 +225,23 @@ class TestPartialTPTrailingSkill(unittest.TestCase):
         client.get_algo_order_state.assert_called_once_with("sl1")
         self.assertEqual(mock_notify.call_count, 2)
 
+    @patch("skills.partial_tp_trailing.notify")
+    def test_rejects_size_below_min_sz(self, mock_notify: MagicMock) -> None:
+        for size_base in (0.0005, 0.0015):
+            with self.subTest(size_base=size_base):
+                client = MagicMock()
+                client.get_instrument_filters.return_value = {
+                    "tickSz": "0.1",
+                    "lotSz": "0.0001",
+                    "minSz": "0.001",
+                }
+                cfg = _make_cfg(size_base=size_base, partial_pct=50.0)
+                with self.assertRaises(ValueError) as ctx:
+                    PartialTPTrailingSkill(client, cfg).run()
+                self.assertIn("minSz", str(ctx.exception))
+                client.place_stop_loss.assert_not_called()
+        mock_notify.assert_not_called()
+
     def test_rejects_invalid_config(self) -> None:
         client = MagicMock()
         bad_cases = [
