@@ -64,7 +64,7 @@ class BotDashboard(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("OKX Bot — Bảng điều khiển")
-        self.geometry("540x520")
+        self.geometry("580x520")
         self.resizable(False, False)
 
         self._closing = False
@@ -98,7 +98,7 @@ class BotDashboard(tk.Tk):
 
     def _build_skills_tab(self) -> None:
         f = self.tab_skills
-        ttk.Label(f, text="Skill: sl_to_trailing", font=("Segoe UI", 10, "bold")).grid(
+        ttk.Label(f, text="Skill: Cắt lỗ → Trailing Stop", font=("Segoe UI", 10, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=4
         )
         self.demo_var = tk.BooleanVar(value=self.cfg.demo)
@@ -107,20 +107,20 @@ class BotDashboard(tk.Tk):
         )
 
         fields = [
-            ("SYMBOL", str(self.cfg.symbol)),
-            ("ENTRY_PRICE", str(self.cfg.entry_price)),
-            ("SIZE_BASE", str(self.cfg.size_base)),
-            ("SL_PCT (%)", str(self.cfg.sl_pct)),
-            ("TRIGGER_PCT (%)", str(self.cfg.trigger_pct)),
-            ("CALLBACK_PCT (%)", str(self.cfg.callback_pct)),
-            ("POLL_INTERVAL_SEC", str(self.cfg.poll_interval_sec)),
+            ("SYMBOL", "Cặp giao dịch", str(self.cfg.symbol)),
+            ("ENTRY_PRICE", "Giá đã mua (USDT)", str(self.cfg.entry_price)),
+            ("SIZE_BASE", "Số lượng coin", str(self.cfg.size_base)),
+            ("SL_PCT", "Cắt lỗ SL (%)", str(self.cfg.sl_pct)),
+            ("TRIGGER_PCT", "Ngưỡng tăng bật Trailing (%)", str(self.cfg.trigger_pct)),
+            ("CALLBACK_PCT", "Độ hồi bán Trailing (%)", str(self.cfg.callback_pct)),
+            ("POLL_INTERVAL_SEC", "Chu kỳ kiểm tra giá (giây)", str(self.cfg.poll_interval_sec)),
         ]
         self.vars: dict[str, tk.StringVar] = {}
-        for i, (label, val) in enumerate(fields, start=1):
-            ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=3)
+        for i, (key, label, val) in enumerate(fields, start=1):
+            ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=3, padx=(0, 8))
             var = tk.StringVar(value=val)
-            self.vars[label] = var
-            ttk.Entry(f, textvariable=var, width=24).grid(row=i, column=1, sticky="w", pady=3)
+            self.vars[key] = var
+            ttk.Entry(f, textvariable=var, width=22).grid(row=i, column=1, sticky="w", pady=3)
 
         btn_frame = ttk.Frame(f)
         btn_frame.grid(row=8, column=0, columnspan=3, sticky="w", pady=10)
@@ -170,9 +170,9 @@ class BotDashboard(tk.Tk):
                 symbol=self.vars["SYMBOL"].get().strip(),
                 entry_price=float(self.vars["ENTRY_PRICE"].get().strip()),
                 size_base=float(self.vars["SIZE_BASE"].get().strip()),
-                sl_pct=float(self.vars["SL_PCT (%)"].get().strip()),
-                trigger_pct=float(self.vars["TRIGGER_PCT (%)"].get().strip()),
-                callback_pct=float(self.vars["CALLBACK_PCT (%)"].get().strip()),
+                sl_pct=float(self.vars["SL_PCT"].get().strip()),
+                trigger_pct=float(self.vars["TRIGGER_PCT"].get().strip()),
+                callback_pct=float(self.vars["CALLBACK_PCT"].get().strip()),
                 poll_interval_sec=float(self.vars["POLL_INTERVAL_SEC"].get().strip()),
                 discord_webhook_url=self.webhook_var.get().strip(),
                 bell_enabled=self.bell_var.get(),
