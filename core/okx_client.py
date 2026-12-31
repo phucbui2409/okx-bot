@@ -107,6 +107,12 @@ class OKXClient:
         data = self._handle_response(resp, "get_last_price")
         return float(data["data"][0]["last"])
 
+    def get_algo_order_state(self, algo_id: str) -> str:
+        path = f"/api/v5/trade/order-algo?algoId={algo_id}"
+        resp = self._client.get(path, headers=self._headers("GET", path))
+        data = self._handle_response(resp, "get_algo_order_state")
+        return str(data["data"][0].get("state", ""))
+
     def place_stop_loss(self, inst_id: str, sz: str, sl_trigger_px: str) -> dict[str, Any]:
         return self._post(
             "/api/v5/trade/order-algo",

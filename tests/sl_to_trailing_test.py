@@ -92,6 +92,20 @@ class TestSLToTrailingSkill(unittest.TestCase):
         client.cancel_algo_order.assert_called_once_with("BTC-USDT", "12345")
         self.assertEqual(mock_notify.call_count, 2)
 
+    @patch("skills.sl_to_trailing.notify")
+    def test_detects_sl_filled_when_price_drops(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "12345", "sCode": "0"}]}
+        client.get_last_price.return_value = 49400.0
+        client.get_algo_order_state.return_value = "effective"
+
+        result = SLToTrailingSkill(client, _make_cfg()).run()
+        self.assertEqual(result, "sl_filled")
+        client.get_algo_order_state.assert_called_once_with("12345")
+        client.cancel_algo_order.assert_not_called()
+        client.place_trailing_stop.assert_not_called()
+        self.assertEqual(mock_notify.call_count, 2)
+
     def test_ensure_ok_rejects_bad_scode(self) -> None:
         with self.assertRaises(RuntimeError):
             OKXClient._ensure_ok(

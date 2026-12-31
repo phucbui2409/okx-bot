@@ -97,6 +97,21 @@ class SLToTrailingSkill:
                     time.sleep(cfg.poll_interval_sec)
                     continue
 
+                if last_price <= sl_price:
+                    try:
+                        state = self.client.get_algo_order_state(algo_id)
+                    except Exception as exc:
+                        log.warning("Kiểm tra trạng thái SL lỗi tạm thời: %s", exc)
+                        state = ""
+                    if state in ("effective", "canceled", "order_failed"):
+                        msg = (
+                            f"🛑 [{cfg.symbol}] Lệnh SL đã kết thúc (trạng thái={state}) "
+                            f"tại giá ~{_fmt_num(last_price)}! Bot tự dừng."
+                        )
+                        log.info(msg)
+                        notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
+                        return "sl_filled"
+
                 if last_price >= trigger_price:
                     log.info(
                         "Trigger hit! last=%s >= %s -> switching to Trailing Stop",
