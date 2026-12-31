@@ -5,7 +5,7 @@ from pathlib import Path
 DEFAULT_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 DEFAULT_ACTIVE_SKILL = "partial_tp_trailing"
 DEFAULT_SL_STEPS = "1.0:0.2,2.0:1.0,4.0:2.5"
-DEFAULT_DCA_RATIOS = "30,30,40"
+DEFAULT_DCA_RATIOS = "50,50"
 
 
 def _load_dotenv(env_path: Path, override: bool = False) -> None:
@@ -43,7 +43,7 @@ class Config:
     dca_enabled: bool = False
     dca_total_usdt: float = 0.0
     dca_ratios: str = DEFAULT_DCA_RATIOS
-    dca_drop_pct: float = 1.0
+    dca_drop_pct: float = 0.8
 
 
 def load_config(env_file: str | Path | None = None, override: bool = False) -> Config:

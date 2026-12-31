@@ -211,6 +211,31 @@ class DCAEntrySkill:
                     _wait(stop_event, cfg.poll_interval_sec)
                     continue
 
+                if filled_orders > 0 and cfg.trigger_pct > 0:
+                    avg_now = float(total_quote_spent / total_base_size)
+                    early_trigger_price = _calc_price(avg_now, cfg.trigger_pct)
+                    if last_price >= early_trigger_price:
+                        res = _build_result(
+                            "completed",
+                            filled_orders,
+                            total_orders,
+                            total_quote_spent,
+                            total_base_size,
+                            fills,
+                        )
+                        msg = (
+                            f"🚀 [{cfg.symbol}] Giá tăng đạt +{_fmt_num(cfg.trigger_pct)}% "
+                            f"(~{_fmt_num(last_price)} >= {_fmt_num(early_trigger_price)}) "
+                            f"khi mới mua {filled_orders}/{total_orders} nhịp! "
+                            f"Dừng gom DCA sớm & bàn giao ngay sang {cfg.active_skill}.\n"
+                            f"Tổng chi: {_fmt_num(res.total_quote_spent)} USDT | "
+                            f"Coin ước tính: {_fmt_num(res.total_base_size)} | "
+                            f"Giá TB: {_fmt_num(res.avg_entry_price)}"
+                        )
+                        log.info(msg)
+                        notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
+                        return res
+
                 should_buy = filled_orders == 0 or (
                     next_target_price is not None and last_price <= next_target_price
                 )
