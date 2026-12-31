@@ -27,6 +27,7 @@ class Config:
     trigger_pct: float
     callback_pct: float
     poll_interval_sec: float
+    discord_webhook_url: str = ""
 
 
 def load_config(env_file: str = ".env") -> Config:
@@ -43,4 +44,5 @@ def load_config(env_file: str = ".env") -> Config:
         trigger_pct=float(os.environ.get("TRIGGER_PCT", "1.0")),
         callback_pct=float(os.environ.get("CALLBACK_PCT", "1.5")),
         poll_interval_sec=float(os.environ.get("POLL_INTERVAL_SEC", "1.0")),
+        discord_webhook_url=os.environ.get("DISCORD_WEBHOOK_URL", ""),
     )

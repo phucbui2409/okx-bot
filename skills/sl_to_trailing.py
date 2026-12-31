@@ -2,6 +2,7 @@ import logging
 import time
 
 from core.config import Config
+from core.notifier import notify
 from core.okx_client import OKXClient
 from skills.base import BaseSkill
 
@@ -57,10 +58,17 @@ class SLToTrailingSkill(BaseSkill):
                     try:
                         self.client.cancel_algo_order(cfg.symbol, algo_id)
                     except Exception as exc:
-                        log.warning("Cancel SL failed (may already be filled/canceled): %s", exc)
+                        msg = f"⚠️ [{cfg.symbol}] Hủy SL lỗi (có thể SL đã khớp bán): {exc}"
+                        log.warning(msg)
+                        notify(cfg.discord_webhook_url, msg)
                         return "sl_cancel_failed"
                     self.client.place_trailing_stop(cfg.symbol, sz, callback_ratio)
+                    msg = (
+                        f"🔔 [{cfg.symbol}] Đã hủy SL & đặt Trailing Stop bán!\n"
+                        f"Giá kích hoạt: {last_price:.2f} | Số lượng: {sz} | Callback: {cfg.callback_pct:.2f}%"
+                    )
                     log.info("Trailing Stop placed | callbackRatio=%s", callback_ratio)
+                    notify(cfg.discord_webhook_url, msg)
                     return "switched_to_trailing"
                 time.sleep(cfg.poll_interval_sec)
         except KeyboardInterrupt:

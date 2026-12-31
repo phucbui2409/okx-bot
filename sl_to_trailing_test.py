@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from core.config import Config
 from skills.sl_to_trailing import SLToTrailingSkill
@@ -24,7 +24,8 @@ def _make_cfg(**overrides) -> Config:
 
 
 class TestSLToTrailingSkill(unittest.TestCase):
-    def test_switches_to_trailing_when_trigger_hit(self) -> None:
+    @patch("skills.sl_to_trailing.notify")
+    def test_switches_to_trailing_when_trigger_hit(self, mock_notify: MagicMock) -> None:
         client = MagicMock()
         client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "12345"}]}
         client.get_last_price.side_effect = [49900.0, 50200.0, 50500.0]
@@ -38,8 +39,10 @@ class TestSLToTrailingSkill(unittest.TestCase):
         client.place_stop_loss.assert_called_once_with("BTC-USDT", "0.02", "49500.00")
         client.cancel_algo_order.assert_called_once_with("BTC-USDT", "12345")
         client.place_trailing_stop.assert_called_once_with("BTC-USDT", "0.02", "0.0150")
+        mock_notify.assert_called_once()
 
-    def test_stops_safely_if_cancel_sl_fails(self) -> None:
+    @patch("skills.sl_to_trailing.notify")
+    def test_stops_safely_if_cancel_sl_fails(self, mock_notify: MagicMock) -> None:
         client = MagicMock()
         client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "12345"}]}
         client.get_last_price.return_value = 50600.0
@@ -50,6 +53,7 @@ class TestSLToTrailingSkill(unittest.TestCase):
 
         self.assertEqual(result, "sl_cancel_failed")
         client.place_trailing_stop.assert_not_called()
+        mock_notify.assert_called_once()
 
     def test_rejects_invalid_config(self) -> None:
         client = MagicMock()
