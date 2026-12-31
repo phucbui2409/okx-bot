@@ -1,4 +1,4 @@
-# OKX Bot — Minimal & Fast
+# OKX Bot
 
 Bot giao dịch OKX **tối giản, ưu tiên tốc độ & hiệu suất**, đi kèm bảng điều khiển nhẹ (`tkinter`) và cảnh báo **Chuông + Discord Webhook**.
 
@@ -30,7 +30,7 @@ okx-bot/
 
 ---
 
-## Cách sử dụng chi tiết
+## Cách sử dụng
 
 ### Bước 1: Mở bảng điều khiển
 - Tải repo (hoặc giải nén file `.zip`) và bấm đúp **`run.bat`**.
