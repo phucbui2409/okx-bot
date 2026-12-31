@@ -6,7 +6,7 @@ Bot giao dịch OKX **tối giản, ưu tiên tốc độ & hiệu suất** (ch�
 - **3 Skill tích hợp sẵn:**
   1. **`partial_tp_trailing` (Chốt lời 1 phần → Trailing Stop):** Đặt `SL` cố định ban đầu → khi giá tăng đạt `+TRIGGER_PCT%`, tự hủy `SL`, bán chốt lời Market `PARTIAL_PCT%` (mặc định `50%`), và đặt `Trailing Stop` (`CALLBACK_PCT%`) cho phần coin còn lại.
   2. **`step_trailing` (Dời SL bậc thang):** Đặt `SL` cố định ban đầu → tự động dời `SL` lên từng bậc theo `SL_STEPS` (mặc định `1.0:0.2,2.0:1.0,4.0:2.5`) để tránh bị rung nhẹ quét sớm; tùy chọn chuyển sang `Trailing Stop` khi đạt `+TRIGGER_PCT%` (đặt `TRIGGER_PCT=0` để chỉ dời `SL` bậc thang thuần túy).
-  3. **`dca_entry` (Mua chia vốn DCA — tùy chọn, dùng chung cho cả 2 skill trên):** Tích **`Bật mua chia vốn (DCA)`** để tự chia vốn `DCA_TOTAL_USDT` theo `DCA_RATIOS` (mặc định `30,30,40`) và mua Market từng nhịp khi giá giảm `DCA_DROP_PCT%` (mặc định `1.0%`), sau đó tự tính **giá mua trung bình thật** và **tổng số coin** bàn giao trực tiếp sang skill bán đang chọn.
+  3. **`dca_entry` (Mua chia vốn DCA — tùy chọn, dùng chung cho cả 2 skill trên):** Tích **`Bật mua chia vốn (DCA)`** để tự chia vốn `DCA_TOTAL_USDT` theo `DCA_RATIOS` (mặc định `50,50`) và mua Market từng nhịp khi giá giảm `DCA_DROP_PCT%` (mặc định `0.8%`), sau đó tự lấy kết quả khớp thực tế (`avgPx`, `accFillSz`, phí) để tính **giá mua trung bình thật** và **tổng số coin thực nhận** bàn giao trực tiếp sang skill bán đang chọn.
 
 ---
 
@@ -19,6 +19,7 @@ okx-bot/
 │   ├── notifier.py                 # Chuông Windows + Discord Webhook
 │   └── okx_client.py               # REST client OKX v5 (httpx keep-alive, check sCode)
 ├── skills/
+│   ├── common.py                   # Helper dùng chung (format số, làm tròn tickSz/lotSz, dừng an toàn)
 │   ├── dca_entry.py                # Skill 3: Mua chia vốn DCA (dùng chung cho Skill 1 & 2)
 │   ├── partial_tp_trailing.py      # Skill 1: SL -> chốt lời 1 phần -> Trailing phần còn lại
 │   └── step_trailing.py            # Skill 2: Dời SL theo bậc thang (SL_STEPS)
@@ -66,15 +67,15 @@ okx-bot/
 | **Chọn Skill** | `ACTIVE_SKILL` | `partial_tp_trailing` hoặc `step_trailing` |
 | **Bật mua chia vốn (DCA)** | `DCA_ENABLED` | Tắt mặc định (`0`); bật (`1`) để chạy `dca_entry` mua chia vốn trước rồi tự bàn giao sang skill bán |
 | **Tổng vốn DCA (USDT)** | `DCA_TOTAL_USDT` | *(Khi bật DCA)* Tổng số USDT chia mua các nhịp |
-| **Tỷ lệ chia (%)** | `DCA_RATIOS` | *(Khi bật DCA)* Tỷ lệ từng nhịp, tổng 100% (mặc định **`30,30,40`**) |
-| **Giảm mỗi nhịp (%)** | `DCA_DROP_PCT` | *(Khi bật DCA)* Nhịp 1 mua ngay; các nhịp sau chờ giảm thêm `%` này so với nhịp trước (mặc định **`1.0`**) |
+| **Tỷ lệ chia (%)** | `DCA_RATIOS` | *(Khi bật DCA)* Tỷ lệ từng nhịp, tổng 100% (mặc định **`50,50`**) |
+| **Giảm mỗi nhịp (%)** | `DCA_DROP_PCT` | *(Khi bật DCA)* Nhịp 1 mua ngay; các nhịp sau chờ giảm thêm `%` này so với nhịp trước (mặc định **`0.8`**) |
 | **Cặp giao dịch** | `SYMBOL` | VD: `BTC-USDT`, `ETH-USDT`, `SOL-USDT` |
 | **Giá đã mua (USDT)** | `ENTRY_PRICE` | Để trống mặc định — nhập đúng giá bạn đã mua |
 | **Số lượng coin** | `SIZE_BASE` | Số coin muốn bot bảo vệ & bán (vd `0.02`) |
 | **Cắt lỗ SL (%)** | `SL_PCT` | Giảm bao nhiêu `%` so với giá mua thì tự cắt lỗ (vd `1.0`) |
 | **Chốt lời trước (%)** | `PARTIAL_PCT` | *(Skill 1)* Phần trăm coin bán chốt lời Market khi đạt ngưỡng (mặc định **`50.0`**) |
 | **Dời SL bậc thang (tăng:SL)** | `SL_STEPS` | *(Skill 2)* Các bậc dời SL, vd **`1.0:0.2,2.0:1.0,4.0:2.5`** (tăng +1% dời SL lên +0.2%, +2% dời lên +1%, +4% dời lên +2.5%) |
-| **Ngưỡng tăng kích hoạt (%)** | `TRIGGER_PCT` | *(Skill 1)* Ngưỡng chốt lời & bật Trailing; *(Skill 2)* ngưỡng chuyển sang Trailing (`0` = chỉ dời SL bậc thang) |
+| **Ngưỡng tăng kích hoạt (%)** | `TRIGGER_PCT` | *(Skill 1)* Ngưỡng chốt lời & bật Trailing (mặc định **`1.5`**); *(Skill 2)* ngưỡng chuyển sang Trailing (`0` = chỉ dời SL bậc thang) |
 | **Độ hồi bán Trailing (%)** | `CALLBACK_PCT` | Tụt bao nhiêu `%` từ đỉnh thì tự bán chốt lời (mặc định **`0.8`**) |
 | **Chu kỳ kiểm tra giá (giây)** | `POLL_INTERVAL_SEC` | Bao nhiêu giây bot hỏi giá OKX 1 lần (vd `1.0`) |
 

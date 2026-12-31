@@ -4,7 +4,14 @@ import threading
 import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
 
-from core.config import DEFAULT_ACTIVE_SKILL, DEFAULT_ENV_PATH, Config, load_config
+from core.config import (
+    DEFAULT_ACTIVE_SKILL,
+    DEFAULT_DCA_DROP_PCT,
+    DEFAULT_DCA_RATIOS,
+    DEFAULT_ENV_PATH,
+    Config,
+    load_config,
+)
 from core.notifier import notify
 from core.okx_client import OKXClient
 from skills.dca_entry import DCAEntrySkill
@@ -109,7 +116,7 @@ class BotDashboard(tk.Tk):
         self._closing = True
         if self._worker and self._worker.is_alive():
             self._stop_event.set()
-            self._worker.join(timeout=3.0)
+            self._worker.join(timeout=6.0)
         self.destroy()
 
     def _build_skills_tab(self) -> None:
@@ -298,14 +305,23 @@ class BotDashboard(tk.Tk):
                 entry_val = float(entry_raw)
                 size_val = float(size_raw)
                 dca_total_val = float(dca_total_raw) if dca_total_raw else 0.0
-                dca_drop_val = float(dca_drop_raw) if dca_drop_raw else 1.0
+                dca_drop_val = float(dca_drop_raw) if dca_drop_raw else DEFAULT_DCA_DROP_PCT
+
+            api_key = self.api_key_var.get().strip() or fresh.api_key
+            secret_key = self.secret_key_var.get().strip() or fresh.secret_key
+            passphrase = self.passphrase_var.get().strip() or fresh.passphrase
+            dca_ratios_val = (
+                self.vars["DCA_RATIOS"].get().strip()
+                if dca_on
+                else (self.vars["DCA_RATIOS"].get().strip() or DEFAULT_DCA_RATIOS)
+            )
 
             return Config(
-                api_key=fresh.api_key,
-                secret_key=fresh.secret_key,
-                passphrase=fresh.passphrase,
+                api_key=api_key,
+                secret_key=secret_key,
+                passphrase=passphrase,
                 demo=self.demo_var.get(),
-                symbol=self.vars["SYMBOL"].get().strip(),
+                symbol=self.vars["SYMBOL"].get().strip().upper(),
                 entry_price=entry_val,
                 size_base=size_val,
                 sl_pct=float(self.vars["SL_PCT"].get().strip()),
@@ -319,7 +335,7 @@ class BotDashboard(tk.Tk):
                 active_skill=skill_id,
                 dca_enabled=dca_on,
                 dca_total_usdt=dca_total_val,
-                dca_ratios=self.vars["DCA_RATIOS"].get().strip(),
+                dca_ratios=dca_ratios_val,
                 dca_drop_pct=dca_drop_val,
             )
         except ValueError:
@@ -424,6 +440,8 @@ class BotDashboard(tk.Tk):
         try:
             run_cfg = cfg
             if cfg.dca_enabled:
+                preview_cfg = replace(cfg, entry_price=1.0, size_base=1.0)
+                self._build_skill(client, preview_cfg).validate()
                 dca_skill = DCAEntrySkill(client, cfg)
                 dca_res = dca_skill.run(stop_event=self._stop_event)
                 logging.info(
@@ -452,7 +470,9 @@ class BotDashboard(tk.Tk):
             result = skill.run(stop_event=self._stop_event)
             logging.info("Hoàn tất skill [%s] | trạng thái=%s", skill.name, result)
         except Exception as exc:
-            logging.error("Lỗi khi chạy skill: %s", exc)
+            err_msg = f"🚨 [{cfg.symbol}] Lỗi khi chạy skill ({cfg.active_skill}): {exc}"
+            logging.error(err_msg)
+            notify(cfg.discord_webhook_url, err_msg, bell_enabled=cfg.bell_enabled)
         finally:
             client.close()
             if not self._closing:
