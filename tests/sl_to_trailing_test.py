@@ -41,7 +41,7 @@ class TestSLToTrailingSkill(unittest.TestCase):
         client.place_stop_loss.assert_called_once_with("BTC-USDT", "0.02", "49500")
         client.cancel_algo_order.assert_called_once_with("BTC-USDT", "12345")
         client.place_trailing_stop.assert_called_once_with("BTC-USDT", "0.02", "0.015")
-        mock_notify.assert_called_once()
+        self.assertEqual(mock_notify.call_count, 2)
 
     @patch("skills.sl_to_trailing.notify")
     def test_stops_safely_if_cancel_sl_fails(self, mock_notify: MagicMock) -> None:
@@ -55,7 +55,7 @@ class TestSLToTrailingSkill(unittest.TestCase):
 
         self.assertEqual(result, "sl_cancel_failed")
         client.place_trailing_stop.assert_not_called()
-        mock_notify.assert_called_once()
+        self.assertEqual(mock_notify.call_count, 2)
 
     @patch("skills.sl_to_trailing.notify")
     def test_replaces_sl_if_trailing_stop_fails(self, mock_notify: MagicMock) -> None:
@@ -70,7 +70,7 @@ class TestSLToTrailingSkill(unittest.TestCase):
 
         self.assertEqual(result, "trailing_failed")
         self.assertEqual(client.place_stop_loss.call_count, 2)
-        mock_notify.assert_called_once()
+        self.assertEqual(mock_notify.call_count, 2)
 
     def test_rejects_invalid_config(self) -> None:
         client = MagicMock()

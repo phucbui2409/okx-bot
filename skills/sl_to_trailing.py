@@ -64,6 +64,12 @@ class SLToTrailingSkill:
         sl_resp = self.client.place_stop_loss(cfg.symbol, sz, sl_str)
         algo_id = sl_resp["data"][0]["algoId"]
         log.info("SL placed | algoId=%s triggerPx=%s", algo_id, sl_str)
+        notify(
+            cfg.discord_webhook_url,
+            f"📌 [{cfg.symbol}] Đã đặt lệnh Stop-Loss!\n"
+            f"Giá kích hoạt SL: {sl_str} | Số lượng: {sz} | algoId: {algo_id}",
+            bell_enabled=cfg.bell_enabled,
+        )
 
         ticks = 0
         try:
