@@ -114,7 +114,7 @@ class BotDashboard(tk.Tk):
 
         fields = [
             ("SYMBOL", "Cặp giao dịch", str(self.cfg.symbol)),
-            ("ENTRY_PRICE", "Giá đã mua (USDT)", str(self.cfg.entry_price)),
+            ("ENTRY_PRICE", "Giá đã mua (USDT)", "" if self.cfg.entry_price == 0 else str(self.cfg.entry_price)),
             ("SIZE_BASE", "Số lượng coin", str(self.cfg.size_base)),
             ("SL_PCT", "Cắt lỗ SL (%)", str(self.cfg.sl_pct)),
             ("TRIGGER_PCT", "Ngưỡng tăng bật Trailing (%)", str(self.cfg.trigger_pct)),

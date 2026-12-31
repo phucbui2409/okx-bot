@@ -45,7 +45,7 @@ def load_config(env_file: str | Path | None = None, override: bool = False) -> C
         passphrase=os.environ.get("OKX_PASSPHRASE", ""),
         demo=os.environ.get("OKX_DEMO", "1") == "1",
         symbol=os.environ.get("SYMBOL", "BTC-USDT"),
-        entry_price=float(os.environ.get("ENTRY_PRICE", "0")),
+        entry_price=float(os.environ.get("ENTRY_PRICE", "") or "0"),
         size_base=float(os.environ.get("SIZE_BASE", "0")),
         sl_pct=float(os.environ.get("SL_PCT", "1.0")),
         trigger_pct=float(os.environ.get("TRIGGER_PCT", "1.0")),
