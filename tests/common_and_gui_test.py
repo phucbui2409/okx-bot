@@ -1,4 +1,6 @@
 from decimal import Decimal
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 import tempfile
 import threading
@@ -222,6 +224,32 @@ class TestCommonConfigAndGui(unittest.TestCase):
 
         mock_step_cls.return_value.run.assert_not_called()
         mock_client_cls.return_value.close.assert_called_once()
+
+    def test_setup_file_logging_creates_logs_dir_and_rotating_handler(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "logs" / "bot.log"
+            root_logger = logging.getLogger()
+            old_level = root_logger.level
+            handler = gui.setup_file_logging(log_path)
+            try:
+                self.assertIsInstance(handler, RotatingFileHandler)
+                self.assertEqual(handler.maxBytes, 1_000_000)
+                self.assertEqual(handler.backupCount, 3)
+                self.assertEqual(handler.encoding, "utf-8")
+                self.assertTrue(log_path.parent.is_dir())
+                # Gọi lại không tạo handler trùng lặp
+                self.assertIs(gui.setup_file_logging(log_path), handler)
+
+                root_logger.setLevel(logging.INFO)
+                logging.getLogger("test.gui_log").info("Ghi nhật ký tiếng Việt OK")
+                handler.flush()
+                content = log_path.read_text(encoding="utf-8")
+                self.assertIn("Ghi nhật ký tiếng Việt OK", content)
+            finally:
+                root_logger.setLevel(old_level)
+                if handler in root_logger.handlers:
+                    root_logger.removeHandler(handler)
+                handler.close()
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 from dataclasses import replace
 import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 import threading
 import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
@@ -19,6 +21,29 @@ from skills.partial_tp_trailing import PartialTPTrailingSkill
 from skills.step_trailing import StepTrailingSkill
 
 MAX_LOG_LINES = 500
+DEFAULT_LOG_PATH = DEFAULT_ENV_PATH.parent / "logs" / "bot.log"
+LOG_MAX_BYTES = 1_000_000
+LOG_BACKUP_COUNT = 3
+
+
+def setup_file_logging(log_path: Path = DEFAULT_LOG_PATH) -> RotatingFileHandler:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    root_logger = logging.getLogger()
+    resolved = log_path.resolve()
+    for existing in root_logger.handlers:
+        if isinstance(existing, RotatingFileHandler) and Path(existing.baseFilename).resolve() == resolved:
+            return existing
+    file_handler = RotatingFileHandler(
+        log_path,
+        maxBytes=LOG_MAX_BYTES,
+        backupCount=LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(
+        logging.Formatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s", "%Y-%m-%d %H:%M:%S")
+    )
+    root_logger.addHandler(file_handler)
+    return file_handler
 
 SKILL_OPTIONS: list[tuple[str, str]] = [
     ("partial_tp_trailing", "Chốt lời 1 phần → Trailing Stop (partial_tp_trailing)"),
@@ -107,16 +132,23 @@ class BotDashboard(tk.Tk):
         self._build_api_tab()
 
         logging.getLogger("httpx").setLevel(logging.WARNING)
-        handler = TextLogHandler(self.log_box, lambda: self._closing)
-        handler.setFormatter(logging.Formatter("%(asctime)s | %(message)s", "%H:%M:%S"))
-        logging.getLogger().addHandler(handler)
-        logging.getLogger().setLevel(logging.INFO)
+        self._text_handler = TextLogHandler(self.log_box, lambda: self._closing)
+        self._text_handler.setFormatter(logging.Formatter("%(asctime)s | %(message)s", "%H:%M:%S"))
+        self._file_handler = setup_file_logging()
+        root_logger = logging.getLogger()
+        root_logger.addHandler(self._text_handler)
+        root_logger.setLevel(logging.INFO)
 
     def _on_close(self) -> None:
         self._closing = True
         if self._worker and self._worker.is_alive():
             self._stop_event.set()
             self._worker.join(timeout=6.0)
+        root_logger = logging.getLogger()
+        for handler in (self._text_handler, self._file_handler):
+            if handler in root_logger.handlers:
+                root_logger.removeHandler(handler)
+            handler.close()
         self.destroy()
 
     def _build_skills_tab(self) -> None:
