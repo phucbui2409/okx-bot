@@ -97,7 +97,9 @@ class BotDashboard(tk.Tk):
 
     def _on_close(self) -> None:
         self._closing = True
-        self._stop_event.set()
+        if self._worker and self._worker.is_alive():
+            self._stop_event.set()
+            self._worker.join(timeout=3.0)
         self.destroy()
 
     def _build_skills_tab(self) -> None:
