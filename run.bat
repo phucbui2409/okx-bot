@@ -32,5 +32,8 @@ if errorlevel 1 (
     )
 )
 
-"%PY%" gui.py
-pause
+set "PYW=%LOCALAPPDATA%\Programs\Python\Python312\pythonw.exe"
+if not exist "%PYW%" set "PYW=pythonw"
+
+start "" "%PYW%" gui.py
+exit /b 0
