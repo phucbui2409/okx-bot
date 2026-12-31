@@ -124,13 +124,18 @@ class StepTrailingSkill:
         steps = self.validate()
         cfg = self.cfg
 
-        tick_sz, lot_sz = fetch_instrument_filters(self.client, cfg.symbol, logger=log)
+        tick_sz, lot_sz, min_sz = fetch_instrument_filters(self.client, cfg.symbol, logger=log)
         px_decimals = step_decimals(tick_sz)
         sz_decimals = step_decimals(lot_sz)
 
         size_dec = round_to_step(Decimal(str(cfg.size_base)), lot_sz)
         if size_dec <= 0:
             raise ValueError("SIZE_BASE sau khi làm tròn theo lotSz phải > 0")
+        if min_sz is not None and size_dec < min_sz:
+            raise ValueError(
+                f"Số lượng đặt lệnh ({_fmt_num(size_dec, max_decimals=sz_decimals)}) nhỏ hơn mức tối thiểu "
+                f"minSz của sàn ({_fmt_num(min_sz)}) cho {cfg.symbol}"
+            )
         sz = _fmt_num(size_dec, max_decimals=sz_decimals)
 
         current_sl_dec = round_to_step(_calc_price(cfg.entry_price, -cfg.sl_pct), tick_sz)

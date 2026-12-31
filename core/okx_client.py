@@ -120,6 +120,7 @@ class OKXClient:
         filters = {
             "tickSz": str(item.get("tickSz", "")),
             "lotSz": str(item.get("lotSz", "")),
+            "minSz": str(item.get("minSz", "")),
         }
         self._instrument_filters_cache[inst_id] = filters
         return filters

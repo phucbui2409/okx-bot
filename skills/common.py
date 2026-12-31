@@ -65,23 +65,36 @@ def fetch_instrument_filters(
     client: OKXClient,
     symbol: str,
     logger: logging.Logger | None = None,
-) -> tuple[Decimal | None, Decimal | None]:
-    """Fetch (tickSz, lotSz) from OKX client with safe fallback to (None, None)."""
+) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+    """Fetch (tickSz, lotSz, minSz) from OKX client with safe fallback to (None, None, None)."""
     active_log = logger or log
     try:
         raw = client.get_instrument_filters(symbol)
     except Exception as exc:
-        active_log.warning("Không lấy được tickSz/lotSz cho %s (dùng mặc định): %s", symbol, exc)
-        return None, None
-    if not isinstance(raw, dict):
-        return None, None
-    tick_sz = parse_decimal(raw.get("tickSz"))
-    lot_sz = parse_decimal(raw.get("lotSz"))
+        active_log.warning("Không lấy được tickSz/lotSz/minSz cho %s (dùng mặc định): %s", symbol, exc)
+        return None, None, None
+
+    if isinstance(raw, dict):
+        raw_tick = raw.get("tickSz")
+        raw_lot = raw.get("lotSz")
+        raw_min = raw.get("minSz")
+    elif isinstance(raw, (tuple, list)):
+        raw_tick = raw[0] if len(raw) >= 1 else None
+        raw_lot = raw[1] if len(raw) >= 2 else None
+        raw_min = raw[2] if len(raw) >= 3 else None
+    else:
+        return None, None, None
+
+    tick_sz = parse_decimal(raw_tick)
+    lot_sz = parse_decimal(raw_lot)
+    min_sz = parse_decimal(raw_min)
     if tick_sz is not None and tick_sz <= 0:
         tick_sz = None
     if lot_sz is not None and lot_sz <= 0:
         lot_sz = None
-    return tick_sz, lot_sz
+    if min_sz is not None and min_sz <= 0:
+        min_sz = None
+    return tick_sz, lot_sz, min_sz
 
 
 def cancel_and_notify_on_stop(

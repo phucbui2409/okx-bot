@@ -9,6 +9,7 @@ from core.config import DEFAULT_DCA_RATIOS, Config
 from core.notifier import notify
 from core.okx_client import OKXClient
 from skills.common import _calc_price, _fmt_num, _wait, parse_decimal
+from skills.step_trailing import parse_sl_steps
 
 log = logging.getLogger(__name__)
 
@@ -129,6 +130,16 @@ class DCAEntrySkill:
     def _validate(self) -> list[Decimal]:
         return self.validate()
 
+    def _resolve_early_handoff_pct(self) -> float:
+        cfg = self.cfg
+        if cfg.trigger_pct > 0:
+            return cfg.trigger_pct
+        if cfg.trigger_pct == 0 and cfg.active_skill == "step_trailing" and cfg.sl_steps.strip():
+            steps = parse_sl_steps(cfg.sl_steps, cfg.sl_pct)
+            if steps:
+                return steps[0].gain_pct
+        return 0.0
+
     def _unwrap_order(self, raw_order: Any) -> dict[str, Any] | None:
         if not isinstance(raw_order, dict):
             return None
@@ -210,6 +221,7 @@ class DCAEntrySkill:
         quote_amounts = self.validate()
         cfg = self.cfg
         total_orders = len(quote_amounts)
+        early_handoff_pct = self._resolve_early_handoff_pct()
 
         log.info(
             "Start %s | %s total=%s USDT ratios=%s drop=%s%%",
@@ -247,9 +259,9 @@ class DCAEntrySkill:
                     _wait(stop_event, cfg.poll_interval_sec)
                     continue
 
-                if filled_orders > 0 and cfg.trigger_pct > 0:
+                if filled_orders > 0 and early_handoff_pct > 0:
                     avg_price = _calc_avg_price(total_quote_spent, total_base_size)
-                    early_trigger_price = _calc_price(avg_price, cfg.trigger_pct)
+                    early_trigger_price = _calc_price(avg_price, early_handoff_pct)
                     if last_price >= early_trigger_price:
                         res = _build_result(
                             "completed",
@@ -260,7 +272,7 @@ class DCAEntrySkill:
                             fills,
                         )
                         msg = (
-                            f"🚀 [{cfg.symbol}] Giá tăng đạt +{_fmt_num(cfg.trigger_pct)}% "
+                            f"🚀 [{cfg.symbol}] Giá tăng đạt +{_fmt_num(early_handoff_pct)}% "
                             f"(~{_fmt_num(last_price)} >= {_fmt_num(early_trigger_price)}) "
                             f"khi mới mua {filled_orders}/{total_orders} nhịp! "
                             f"Dừng gom DCA sớm & bàn giao ngay sang {cfg.active_skill}.\n"

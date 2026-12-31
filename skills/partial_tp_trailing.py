@@ -87,7 +87,7 @@ class PartialTPTrailingSkill:
         total_sz, partial_sz, remain_sz = self.validate()
         cfg = self.cfg
 
-        tick_sz, lot_sz = fetch_instrument_filters(self.client, cfg.symbol, logger=log)
+        tick_sz, lot_sz, min_sz = fetch_instrument_filters(self.client, cfg.symbol, logger=log)
         px_decimals = step_decimals(tick_sz)
         sz_decimals = step_decimals(lot_sz)
 
@@ -97,6 +97,19 @@ class PartialTPTrailingSkill:
             remain_sz = round_to_step(total_sz - partial_sz, lot_sz)
             if total_sz <= 0 or partial_sz <= 0 or remain_sz <= 0:
                 raise ValueError("Số lượng chia chốt lời và phần còn lại sau khi làm tròn theo lotSz phải > 0")
+
+        if min_sz is not None:
+            if total_sz < min_sz:
+                raise ValueError(
+                    f"Tổng số lượng đặt SL ({_fmt_num(total_sz, max_decimals=sz_decimals)}) nhỏ hơn mức tối thiểu "
+                    f"minSz của sàn ({_fmt_num(min_sz)}) cho {cfg.symbol}"
+                )
+            if partial_sz < min_sz or remain_sz < min_sz:
+                raise ValueError(
+                    f"Số lượng chốt lời ({_fmt_num(partial_sz, max_decimals=sz_decimals)}) hoặc phần Trailing còn lại "
+                    f"({_fmt_num(remain_sz, max_decimals=sz_decimals)}) nhỏ hơn mức tối thiểu minSz của sàn "
+                    f"({_fmt_num(min_sz)}) cho {cfg.symbol}"
+                )
 
         sl_price_dec = round_to_step(_calc_price(cfg.entry_price, -cfg.sl_pct), tick_sz)
         if sl_price_dec <= 0:

@@ -453,7 +453,20 @@ class BotDashboard(tk.Tk):
                     dca_res.avg_entry_price,
                     dca_res.total_base_size,
                 )
-                if dca_res.status != "completed" or self._stop_event.is_set():
+                if self._stop_event.is_set():
+                    return
+                if dca_res.status == "buy_failed" and dca_res.filled_orders > 0 and dca_res.total_base_size > 0:
+                    logging.warning(
+                        "⚠️ [%s] DCA gặp lỗi giữa chừng (đã mua %d/%d nhịp). "
+                        "Vẫn bàn giao phần đã mua (tổng coin=%s, giá TB=%s) sang [%s] để đặt SL bảo vệ vốn!",
+                        cfg.symbol,
+                        dca_res.filled_orders,
+                        dca_res.total_orders,
+                        dca_res.total_base_size,
+                        dca_res.avg_entry_price,
+                        cfg.active_skill,
+                    )
+                elif dca_res.status != "completed":
                     return
                 run_cfg = replace(
                     cfg,
