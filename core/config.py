@@ -1,0 +1,46 @@
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def _load_dotenv(env_path: Path) -> None:
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip())
+
+
+@dataclass(frozen=True, slots=True)
+class Config:
+    api_key: str
+    secret_key: str
+    passphrase: str
+    demo: bool
+    symbol: str
+    entry_price: float
+    size_base: float
+    sl_pct: float
+    trigger_pct: float
+    callback_pct: float
+    poll_interval_sec: float
+
+
+def load_config(env_file: str = ".env") -> Config:
+    _load_dotenv(Path(env_file))
+    return Config(
+        api_key=os.environ.get("OKX_API_KEY", ""),
+        secret_key=os.environ.get("OKX_SECRET_KEY", ""),
+        passphrase=os.environ.get("OKX_PASSPHRASE", ""),
+        demo=os.environ.get("OKX_DEMO", "1") == "1",
+        symbol=os.environ.get("SYMBOL", "BTC-USDT"),
+        entry_price=float(os.environ.get("ENTRY_PRICE", "0")),
+        size_base=float(os.environ.get("SIZE_BASE", "0")),
+        sl_pct=float(os.environ.get("SL_PCT", "1.0")),
+        trigger_pct=float(os.environ.get("TRIGGER_PCT", "1.0")),
+        callback_pct=float(os.environ.get("CALLBACK_PCT", "1.5")),
+        poll_interval_sec=float(os.environ.get("POLL_INTERVAL_SEC", "1.0")),
+    )
