@@ -486,10 +486,11 @@ class TestCommonConfigAndGui(unittest.TestCase):
         self.assertIn("🟢", msg)
         self.assertNotIn("🔴", msg)
         self.assertIn("**51,000 USDT**", msg)
-        self.assertIn("**1,020.00 USDT**", msg)
-        self.assertIn("**26,316,000 đ**", msg)
-        self.assertIn("**+$20.00**", msg)
-        self.assertIn("**+516,000 đ**", msg)
+        self.assertIn("**1,018.98 USDT**", msg)
+        self.assertIn("**26,289,684 đ**", msg)
+        self.assertIn("**+$17.98**", msg)
+        self.assertIn("**+463,884 đ**", msg)
+        self.assertIn("đã trừ phí ~$2.02", msg)
 
     @patch("skills.common.notify")
     def test_watch_trailing_and_notify_loss_red_bold_and_vnd(self, mock_notify: MagicMock) -> None:
@@ -513,10 +514,66 @@ class TestCommonConfigAndGui(unittest.TestCase):
         self.assertIn("🔴", msg)
         self.assertNotIn("🟢", msg)
         self.assertIn("**49,541.6 USDT**", msg)
-        self.assertIn("**495.42 USDT**", msg)
-        self.assertIn("**12,781,733 đ**", msg)
-        self.assertIn("**-$4.58**", msg)
-        self.assertIn("**-118,267 đ**", msg)
+        self.assertIn("**494.92 USDT**", msg)
+        self.assertIn("**12,768,951 đ**", msg)
+        self.assertIn("**-$5.58**", msg)
+        self.assertIn("**-143,949 đ**", msg)
+        self.assertIn("đã trừ phí ~$1.00", msg)
+
+    @patch("skills.common.notify")
+    def test_watch_trailing_uses_executed_avg_px_and_actual_fee_from_order_and_algo(
+        self, mock_notify: MagicMock
+    ) -> None:
+        cfg = self._make_trailing_cfg()
+
+        # 1) Lấy avgPx và fee thực tế (USDT) từ get_order qua ordId của get_algo_order
+        client = MagicMock()
+        client.get_algo_order_state.return_value = "effective"
+        client.get_algo_order.return_value = {"algoId": "tr_ord", "ordId": "o_sell_1", "actualPx": "51100"}
+        client.get_order.return_value = {
+            "ordId": "o_sell_1",
+            "avgPx": "51200",
+            "accFillSz": "0.02",
+            "fee": "-0.80",
+            "feeCcy": "USDT",
+        }
+        status = watch_trailing_and_notify(client, cfg, "tr_ord", "0.02", 50000.0, usd_vnd=25800.0, fee_pct=0.10)
+        self.assertEqual(status, "trailing_filled")
+        client.get_order.assert_called_once_with("BTC-USDT", "o_sell_1")
+        client.get_last_price.assert_not_called()
+        msg = mock_notify.call_args.args[1]
+        # gross=1024, buy_fee=1.00, sell_fee=0.80 (thực tế) -> total_fee=1.80
+        # proceeds=1023.20, pnl=24 - 1.80 = +22.20 (+572,760 đ)
+        self.assertIn("**51,200 USDT**", msg)
+        self.assertIn("**1,023.20 USDT**", msg)
+        self.assertIn("**+$22.20**", msg)
+        self.assertIn("**+572,760 đ**", msg)
+        self.assertIn("đã trừ phí ~$1.80", msg)
+
+        # 2) Lấy actualPx từ get_algo_order (không có ordId) và fee_pct=0 không trừ phí
+        mock_notify.reset_mock()
+        client2 = MagicMock()
+        client2.get_algo_order_state.return_value = "effective"
+        client2.get_algo_order.return_value = {"algoId": "tr_algo", "actualPx": "51000"}
+        status2 = watch_trailing_and_notify(client2, cfg, "tr_algo", "0.02", 50000.0, usd_vnd=25800.0, fee_pct=0.0)
+        self.assertEqual(status2, "trailing_filled")
+        client2.get_last_price.assert_not_called()
+        msg2 = mock_notify.call_args.args[1]
+        self.assertIn("**51,000 USDT**", msg2)
+        self.assertIn("**1,020.00 USDT**", msg2)
+        self.assertIn("**+$20.00**", msg2)
+        self.assertNotIn("đã trừ phí", msg2)
+
+        # 3) get_algo_order lỗi -> fallback sang get_last_price() bình thường
+        mock_notify.reset_mock()
+        client3 = MagicMock()
+        client3.get_algo_order_state.return_value = "effective"
+        client3.get_algo_order.side_effect = RuntimeError("timeout")
+        client3.get_last_price.return_value = 51000.0
+        status3 = watch_trailing_and_notify(client3, cfg, "tr_fb", "0.02", 50000.0, usd_vnd=25800.0)
+        self.assertEqual(status3, "trailing_filled")
+        client3.get_last_price.assert_called_once_with("BTC-USDT")
+        self.assertIn("**+$17.98**", mock_notify.call_args.args[1])
 
     @patch("skills.common.notify")
     def test_watch_trailing_and_notify_canceled_failed_and_stop_event(self, mock_notify: MagicMock) -> None:
@@ -574,8 +631,8 @@ class TestCommonConfigAndGui(unittest.TestCase):
         self.assertEqual(step_client.get_algo_order_state.call_count, 2)
         step_final_msg = mock_step_notify.call_args_list[-1].args[1]
         self.assertIn("🟢", step_final_msg)
-        self.assertIn("**+$30.00**", step_final_msg)
-        self.assertIn("**+774,000 đ**", step_final_msg)
+        self.assertIn("**+$27.97**", step_final_msg)
+        self.assertIn("**+721,626 đ**", step_final_msg)
 
         # 2) PartialTPTrailingSkill: trigger at tick 1, trailing fills at 49800 (dưới entry 50000) -> loss 🔴
         ptp_client = MagicMock()
@@ -591,8 +648,8 @@ class TestCommonConfigAndGui(unittest.TestCase):
         self.assertEqual(ptp_res, "trailing_filled")
         ptp_final_msg = mock_ptp_notify.call_args_list[-1].args[1]
         self.assertIn("🔴", ptp_final_msg)
-        self.assertIn("**-$2.00**", ptp_final_msg)
-        self.assertIn("**-51,600 đ**", ptp_final_msg)
+        self.assertIn("**-$3.00**", ptp_final_msg)
+        self.assertIn("**-77,348 đ**", ptp_final_msg)
 
 
 if __name__ == "__main__":

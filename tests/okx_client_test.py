@@ -187,6 +187,33 @@ class TestOKXClient(unittest.TestCase):
         finally:
             client.close()
 
+    def test_get_algo_order_and_state_sends_signed_request(self) -> None:
+        client = OKXClient("k", "secret", "p", demo=True)
+        try:
+            captured: dict = {}
+
+            def fake_get(path: str, headers: dict[str, str]) -> httpx.Response:
+                captured["path"] = path
+                captured["headers"] = headers
+                req = httpx.Request("GET", f"https://www.okx.com{path}", headers=headers)
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={
+                        "code": "0",
+                        "data": [{"algoId": "a1", "state": "effective", "actualPx": "51234.5", "ordId": "o1"}],
+                    },
+                )
+
+            client._client.get = MagicMock(side_effect=fake_get)
+            item = client.get_algo_order("a1")
+            self.assertEqual(captured["path"], "/api/v5/trade/order-algo?algoId=a1")
+            self.assertEqual(item["actualPx"], "51234.5")
+            self.assertEqual(item["ordId"], "o1")
+            self.assertEqual(client.get_algo_order_state("a1"), "effective")
+        finally:
+            client.close()
+
     def test_get_instrument_filters_fetches_and_caches(self) -> None:
         client = OKXClient("k", "secret", "p", demo=True)
         try:

@@ -14,6 +14,7 @@ log = logging.getLogger(__name__)
 
 ALGO_STATE_CHECK_INTERVAL = 10
 DEFAULT_USD_VND = 25800.0
+DEFAULT_SPOT_FEE_PCT = 0.10
 
 
 def _fmt_num(value: float | Decimal, max_decimals: int = 8) -> str:
@@ -155,6 +156,102 @@ def _cancel_trailing_on_stop(
     notify_fn(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
 
 
+def _unwrap_dict(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    data = raw.get("data")
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        return data[0]
+    return raw
+
+
+def _extract_positive_decimal(item: dict[str, Any] | None, *keys: str) -> Decimal | None:
+    if not item:
+        return None
+    for key in keys:
+        val = parse_decimal(item.get(key))
+        if val is not None and val > 0:
+            return val
+    return None
+
+
+def _extract_linked_order_id(algo_info: dict[str, Any] | None) -> str:
+    if not algo_info:
+        return ""
+    raw_id = algo_info.get("ordId")
+    if isinstance(raw_id, str) and raw_id.strip():
+        return raw_id.strip()
+    ord_list = algo_info.get("ordIdList")
+    if isinstance(ord_list, list):
+        for candidate in ord_list:
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+    return ""
+
+
+def _resolve_sell_fee_usd(
+    src: dict[str, Any] | None,
+    symbol: str,
+    sell_price_dec: Decimal,
+) -> Decimal | None:
+    if not src:
+        return None
+    fee_dec = parse_decimal(src.get("fee"))
+    if fee_dec is None or fee_dec == 0:
+        return None
+    fee_abs = abs(fee_dec)
+    parts = symbol.split("-", 1)
+    base_ccy = parts[0].strip().upper() if parts else ""
+    quote_ccy = parts[1].strip().upper() if len(parts) > 1 else ""
+    fee_ccy = str(src.get("feeCcy", "")).strip().upper()
+    if fee_ccy == base_ccy and base_ccy:
+        return fee_abs * sell_price_dec
+    if fee_ccy == "" or fee_ccy == quote_ccy:
+        return fee_abs
+    return None
+
+
+def _resolve_trailing_execution(
+    client: OKXClient,
+    cfg: Config,
+    trailing_algo_id: str,
+    logger: logging.Logger,
+) -> tuple[Decimal | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Read executed fill price/details from get_algo_order / get_order, falling back to get_last_price."""
+    algo_info: dict[str, Any] | None = None
+    order_info: dict[str, Any] | None = None
+
+    get_algo_fn = getattr(client, "get_algo_order", None)
+    if callable(get_algo_fn):
+        try:
+            algo_info = _unwrap_dict(get_algo_fn(trailing_algo_id))
+        except Exception as exc:
+            logger.warning("Đọc chi tiết lệnh Trailing Stop (algoId=%s) lỗi (sẽ dùng fallback): %s", trailing_algo_id, exc)
+
+    ord_id = _extract_linked_order_id(algo_info)
+    if ord_id:
+        get_order_fn = getattr(client, "get_order", None)
+        if callable(get_order_fn):
+            try:
+                order_info = _unwrap_dict(get_order_fn(cfg.symbol, ord_id))
+            except Exception as exc:
+                logger.warning("Đọc chi tiết fill lệnh %s lỗi (sẽ dùng fallback): %s", ord_id, exc)
+
+    sell_price_dec = _extract_positive_decimal(order_info, "avgPx", "fillPx")
+    if sell_price_dec is None:
+        sell_price_dec = _extract_positive_decimal(algo_info, "avgPx", "actualPx")
+
+    if sell_price_dec is None:
+        try:
+            raw_px = client.get_last_price(cfg.symbol)
+            if isinstance(raw_px, (int, float)) and not isinstance(raw_px, bool) and math.isfinite(raw_px) and raw_px > 0:
+                sell_price_dec = parse_decimal(raw_px)
+        except Exception as exc:
+            logger.warning("Lấy giá bán Trailing Stop lỗi (vẫn gửi thông báo): %s", exc)
+
+    return sell_price_dec, order_info, algo_info
+
+
 def watch_trailing_and_notify(
     client: OKXClient,
     cfg: Config,
@@ -164,10 +261,11 @@ def watch_trailing_and_notify(
     stop_event: threading.Event | None = None,
     max_ticks: int | None = None,
     usd_vnd: float = DEFAULT_USD_VND,
+    fee_pct: float = DEFAULT_SPOT_FEE_PCT,
     notify_fn: Callable[..., bool] | None = None,
     logger: logging.Logger | None = None,
 ) -> str:
-    """Poll a Trailing Stop algo order until filled/ended/stopped and notify Discord with PnL."""
+    """Poll a Trailing Stop algo order until filled/ended/stopped and notify Discord with net PnL."""
     if not isinstance(trailing_algo_id, str) or not trailing_algo_id.strip():
         return "untracked"
 
@@ -176,6 +274,11 @@ def watch_trailing_and_notify(
     sell_size_dec = parse_decimal(sell_size_str)
     entry_dec = parse_decimal(entry_price)
     usd_vnd_dec = parse_decimal(usd_vnd)
+    fee_rate = (
+        Decimal(str(fee_pct)) / Decimal(100)
+        if isinstance(fee_pct, (int, float, Decimal)) and not isinstance(fee_pct, bool) and math.isfinite(float(fee_pct)) and float(fee_pct) > 0
+        else Decimal(0)
+    )
 
     ticks = 0
     try:
@@ -200,32 +303,42 @@ def watch_trailing_and_notify(
                 return "untracked"
 
             if state == "effective":
-                sell_price_dec: Decimal | None = None
-                try:
-                    raw_px = client.get_last_price(cfg.symbol)
-                    if isinstance(raw_px, (int, float)) and not isinstance(raw_px, bool) and math.isfinite(raw_px) and raw_px > 0:
-                        sell_price_dec = parse_decimal(raw_px)
-                except Exception as exc:
-                    active_log.warning("Lấy giá bán Trailing Stop lỗi (vẫn gửi thông báo): %s", exc)
+                sell_price_dec, order_info, algo_info = _resolve_trailing_execution(
+                    client, cfg, trailing_algo_id, active_log
+                )
+                actual_size_dec = _extract_positive_decimal(order_info, "accFillSz") or _extract_positive_decimal(
+                    algo_info, "actualSz"
+                )
+                qty_dec = actual_size_dec if actual_size_dec is not None else sell_size_dec
 
                 if (
                     sell_price_dec is not None
-                    and sell_size_dec is not None
-                    and sell_size_dec > 0
+                    and qty_dec is not None
+                    and qty_dec > 0
                     and entry_dec is not None
                     and usd_vnd_dec is not None
                 ):
-                    proceeds_usd = sell_price_dec * sell_size_dec
+                    cost_usd = entry_dec * qty_dec
+                    gross_proceeds_usd = sell_price_dec * qty_dec
+                    actual_sell_fee = _resolve_sell_fee_usd(order_info, cfg.symbol, sell_price_dec)
+                    if actual_sell_fee is None:
+                        actual_sell_fee = _resolve_sell_fee_usd(algo_info, cfg.symbol, sell_price_dec)
+                    sell_fee_usd = actual_sell_fee if actual_sell_fee is not None else gross_proceeds_usd * fee_rate
+                    buy_fee_usd = cost_usd * fee_rate
+                    total_fee_usd = buy_fee_usd + sell_fee_usd
+
+                    proceeds_usd = gross_proceeds_usd - sell_fee_usd
                     proceeds_vnd = proceeds_usd * usd_vnd_dec
-                    pnl_usd = (sell_price_dec - entry_dec) * sell_size_dec
+                    pnl_usd = (gross_proceeds_usd - cost_usd) - total_fee_usd
                     pnl_vnd = pnl_usd * usd_vnd_dec
                     dot = "🟢" if pnl_usd >= 0 else "🔴"
                     sign = "+" if pnl_usd >= 0 else "-"
+                    fee_note = f" (đã trừ phí ~${total_fee_usd:,.2f})" if total_fee_usd > 0 else ""
                     msg = (
                         f"✅ **[{cfg.symbol}]** Đã bán Trailing Stop!\n"
                         f"Giá bán: **{_fmt_price(sell_price_dec)} USDT** | "
                         f"Thu về: **{proceeds_usd:,.2f} USDT** (~**{proceeds_vnd:,.0f} đ**)\n"
-                        f"Lời/Lỗ: {dot} **{sign}${abs(pnl_usd):,.2f}** (**{sign}{abs(pnl_vnd):,.0f} đ**)"
+                        f"Lời/Lỗ: {dot} **{sign}${abs(pnl_usd):,.2f}** (**{sign}{abs(pnl_vnd):,.0f} đ**){fee_note}"
                     )
                 else:
                     msg = f"✅ **[{cfg.symbol}]** Đã bán Trailing Stop! (algoId={trailing_algo_id})"
