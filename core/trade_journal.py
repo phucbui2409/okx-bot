@@ -54,10 +54,11 @@ def record_trade(entry: dict[str, Any], path: str | Path = DEFAULT_TRADES_PATH) 
 
 def summarize_trades(
     days: int | float | None = None,
+    demo: bool | None = None,
     path: str | Path = DEFAULT_TRADES_PATH,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Aggregate trade statistics from JSONL journal (optionally filtered to last `days`)."""
+    """Aggregate trade statistics from JSONL journal (optionally filtered by `days` and `demo`)."""
     target = Path(path)
     if days is not None and (not math.isfinite(float(days)) or float(days) <= 0):
         raise ValueError("days phải > 0")
@@ -104,6 +105,11 @@ def summarize_trades(
         if cutoff is not None:
             ts = _parse_iso_timestamp(item.get("timestamp"))
             if ts is None or ts < cutoff:
+                continue
+
+        if demo is not None:
+            raw_demo = item.get("demo")
+            if not isinstance(raw_demo, bool) or raw_demo is not bool(demo):
                 continue
 
         pnl_usd = _to_finite_float(item.get("pnl_usd"))

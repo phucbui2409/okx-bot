@@ -2,20 +2,29 @@ import logging
 import math
 import threading
 from decimal import Decimal
+from typing import Any
 
 from core.config import Config
 from core.notifier import notify
 from core.okx_client import OKXClient
 from core.state import clear_state, save_state
+from core.trade_journal import record_trade
 from skills.common import (
     ALGO_STATE_CHECK_INTERVAL,
+    DEFAULT_SPOT_FEE_PCT,
+    DEFAULT_USD_VND,
     _calc_price,
+    _extract_positive_decimal,
     _fmt_num,
+    _resolve_sell_fee_usd,
+    _to_fee_rate,
+    _unwrap_dict,
     _wait,
     cancel_and_notify_on_stop,
     extract_algo_id,
     fetch_instrument_filters,
     notify_algo_filled,
+    parse_decimal,
     round_to_step,
     step_decimals,
     watch_trailing_and_notify,
@@ -45,6 +54,82 @@ class PartialTPTrailingSkill:
             clear_state()
         except Exception as exc:
             log.warning("Xóa state thất bại (bỏ qua): %s", exc)
+
+    def _record_partial_tp_trade(self, sell_resp: Any, sell_size_str: str, fallback_price: float) -> None:
+        cfg = self.cfg
+        sell_item = _unwrap_dict(sell_resp)
+        ord_id = ""
+        if sell_item:
+            raw_ord_id = sell_item.get("ordId")
+            if isinstance(raw_ord_id, str) and raw_ord_id.strip():
+                ord_id = raw_ord_id.strip()
+
+        order_info: dict[str, Any] | None = None
+        if ord_id:
+            get_order_fn = getattr(self.client, "get_order", None)
+            if callable(get_order_fn):
+                try:
+                    order_info = _unwrap_dict(get_order_fn(cfg.symbol, ord_id))
+                except Exception as exc:
+                    log.warning("Đọc chi tiết fill lệnh chốt lời %s lỗi (dùng fallback): %s", ord_id, exc)
+
+        sell_price_dec = (
+            _extract_positive_decimal(order_info, "avgPx", "fillPx")
+            or _extract_positive_decimal(sell_item, "avgPx", "fillPx")
+            or parse_decimal(fallback_price)
+        )
+        actual_size_dec = (
+            _extract_positive_decimal(order_info, "accFillSz")
+            or _extract_positive_decimal(sell_item, "accFillSz")
+        )
+        qty_dec = actual_size_dec if actual_size_dec is not None else parse_decimal(sell_size_str)
+        entry_dec = parse_decimal(cfg.entry_price)
+        usd_vnd_dec = parse_decimal(DEFAULT_USD_VND)
+
+        if (
+            sell_price_dec is None
+            or sell_price_dec <= 0
+            or qty_dec is None
+            or qty_dec <= 0
+            or entry_dec is None
+            or usd_vnd_dec is None
+        ):
+            return
+
+        cost_usd = entry_dec * qty_dec
+        gross_proceeds_usd = sell_price_dec * qty_dec
+        actual_sell_fee = _resolve_sell_fee_usd(order_info, cfg.symbol, sell_price_dec)
+        if actual_sell_fee is None:
+            actual_sell_fee = _resolve_sell_fee_usd(sell_item, cfg.symbol, sell_price_dec)
+        sell_fee_rate = _to_fee_rate(DEFAULT_SPOT_FEE_PCT)
+        buy_fee_rate = _to_fee_rate(0.0 if getattr(cfg, "dca_enabled", False) else DEFAULT_SPOT_FEE_PCT)
+        sell_fee_usd = actual_sell_fee if actual_sell_fee is not None else gross_proceeds_usd * sell_fee_rate
+        buy_fee_usd = cost_usd * buy_fee_rate
+        total_fee_usd = buy_fee_usd + sell_fee_usd
+
+        proceeds_usd = gross_proceeds_usd - sell_fee_usd
+        pnl_usd = (gross_proceeds_usd - cost_usd) - total_fee_usd
+        pnl_vnd = pnl_usd * usd_vnd_dec
+
+        try:
+            record_trade(
+                {
+                    "symbol": cfg.symbol,
+                    "skill": self.name,
+                    "label": f"Partial TP ({_fmt_num(cfg.partial_pct)}%)",
+                    "algo_id": ord_id,
+                    "entry_price": float(entry_dec),
+                    "sell_price": float(sell_price_dec),
+                    "size": float(qty_dec),
+                    "proceeds_usd": float(proceeds_usd),
+                    "fee_usd": float(total_fee_usd),
+                    "pnl_usd": float(pnl_usd),
+                    "pnl_vnd": float(pnl_vnd),
+                    "demo": bool(getattr(cfg, "demo", True)),
+                }
+            )
+        except Exception as exc:
+            log.warning("Ghi nhật ký giao dịch chốt lời 1 phần lỗi (bỏ qua): %s", exc)
 
     def validate(self) -> tuple[Decimal, Decimal, Decimal]:
         cfg = self.cfg
@@ -247,7 +332,7 @@ class PartialTPTrailingSkill:
                         return "sl_cancel_failed"
 
                     try:
-                        self.client.place_market_sell(cfg.symbol, sz_partial)
+                        sell_resp = self.client.place_market_sell(cfg.symbol, sz_partial)
                     except Exception as exc:
                         self._restore_sl(
                             sz_total,
@@ -256,6 +341,8 @@ class PartialTPTrailingSkill:
                             f"sau khi đã hủy SL: {exc}. Đang thử đặt lại SL ({sl_str}) cho toàn bộ {sz_total}!",
                         )
                         return "partial_tp_failed"
+
+                    self._record_partial_tp_trade(sell_resp, sz_partial, last_price)
 
                     try:
                         trailing_resp = self.client.place_trailing_stop(cfg.symbol, sz_remain, callback_ratio)

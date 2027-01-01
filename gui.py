@@ -558,20 +558,24 @@ class BotDashboard(tk.Tk):
     def _send_trade_summary(self, days: int, title: str) -> None:
         url = self.webhook_var.get().strip()
         bell = self.bell_var.get()
+        is_demo = bool(self.demo_var.get())
         if not url:
             messagebox.showwarning("Chưa có URL", "Vui lòng nhập Discord Webhook URL để gửi báo cáo.")
             return
 
+        mode_label = "Demo" if is_demo else "Live"
+        report_title = f"{title} [{mode_label}]"
+
         def _do_send() -> None:
-            summary = summarize_trades(days=days)
-            msg = format_summary_message(summary, title=title)
+            summary = summarize_trades(days=days, demo=is_demo)
+            msg = format_summary_message(summary, title=report_title)
             ok = notify(url, msg, bell_enabled=bell)
             if ok:
-                logging.info("Đã gửi %s lên Discord (%d lệnh).", title, summary["total_trades"])
+                logging.info("Đã gửi %s lên Discord (%d lệnh).", report_title, summary["total_trades"])
             if not self._closing:
                 try:
                     if ok:
-                        self.after(0, lambda: messagebox.showinfo("OKX Bot", f"Đã gửi {title} lên Discord!"))
+                        self.after(0, lambda: messagebox.showinfo("OKX Bot", f"Đã gửi {report_title} lên Discord!"))
                     else:
                         self.after(
                             0,
