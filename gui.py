@@ -117,6 +117,10 @@ class BotDashboard(tk.Tk):
         self.geometry("640x780")
         self.minsize(580, 720)
         self.resizable(True, True)
+        try:
+            self.state("zoomed")
+        except tk.TclError:
+            pass
 
         self._closing = False
         self.protocol("WM_DELETE_WINDOW", self._on_close)
