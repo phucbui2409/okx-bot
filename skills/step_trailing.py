@@ -7,6 +7,7 @@ from decimal import Decimal
 from core.config import DEFAULT_SL_STEPS, Config
 from core.notifier import notify
 from core.okx_client import OKXClient
+from core.state import clear_state, save_state
 from skills.common import (
     ALGO_STATE_CHECK_INTERVAL,
     _calc_price,
@@ -81,6 +82,19 @@ class StepTrailingSkill:
     def __init__(self, client: OKXClient, cfg: Config) -> None:
         self.client = client
         self.cfg = cfg
+
+    def _persist_state(self, **fields: object) -> None:
+        payload = {"skill": self.name, "symbol": self.cfg.symbol, **fields}
+        try:
+            save_state(payload)
+        except Exception as exc:
+            log.warning("Lưu state thất bại (bỏ qua): %s", exc)
+
+    def _clear_state(self) -> None:
+        try:
+            clear_state()
+        except Exception as exc:
+            log.warning("Xóa state thất bại (bỏ qua): %s", exc)
 
     def validate(self) -> list[SLStep]:
         cfg = self.cfg
@@ -176,6 +190,15 @@ class StepTrailingSkill:
 
         sl_resp = self.client.place_stop_loss(cfg.symbol, sz, current_sl_str)
         algo_id = sl_resp["data"][0]["algoId"]
+        self._persist_state(
+            status="sl_active",
+            order_type="stop_loss",
+            algo_id=algo_id,
+            entry_price=cfg.entry_price,
+            size=sz,
+            sl_price=current_sl_str,
+            step_idx=current_step_idx,
+        )
         log.info("SL placed | algoId=%s triggerPx=%s", algo_id, current_sl_str)
         notify(
             cfg.discord_webhook_url,
@@ -189,6 +212,7 @@ class StepTrailingSkill:
             while max_ticks is None or ticks < max_ticks:
                 if stop_event and stop_event.is_set():
                     cancel_and_notify_on_stop(self.client, cfg, algo_id, notify_fn=notify, logger=log)
+                    self._clear_state()
                     return "stopped"
 
                 ticks += 1
@@ -222,6 +246,7 @@ class StepTrailingSkill:
                             notify_fn=notify,
                             logger=log,
                         )
+                        self._clear_state()
                         return "sl_filled"
                     if state in ("canceled", "order_failed"):
                         step_info = f" (bậc {current_step_idx + 1})" if current_step_idx >= 0 else ""
@@ -231,6 +256,7 @@ class StepTrailingSkill:
                         )
                         log.info(msg)
                         notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
+                        self._clear_state()
                         return "sl_filled"
 
                 if trigger_price is not None and last_price >= trigger_price:
@@ -257,6 +283,15 @@ class StepTrailingSkill:
                         try:
                             fallback_resp = self.client.place_stop_loss(cfg.symbol, sz, current_sl_str)
                             algo_id = fallback_resp["data"][0]["algoId"]
+                            self._persist_state(
+                                status="sl_restored",
+                                order_type="stop_loss",
+                                algo_id=algo_id,
+                                entry_price=cfg.entry_price,
+                                size=sz,
+                                sl_price=current_sl_str,
+                                step_idx=current_step_idx,
+                            )
                             alert += f" | Đã đặt lại SL (algoId={algo_id})."
                         except Exception as sl_exc:
                             alert += f" | Đặt lại SL cũng LỖI: {sl_exc} — VỊ THẾ ĐANG KHÔNG CÓ SL!"
@@ -272,6 +307,15 @@ class StepTrailingSkill:
                     notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
 
                     trailing_algo_id = extract_algo_id(trailing_resp)
+                    self._persist_state(
+                        status="trailing_active",
+                        order_type="trailing_stop",
+                        algo_id=trailing_algo_id,
+                        entry_price=cfg.entry_price,
+                        size=sz,
+                        callback_ratio=callback_ratio,
+                        step_idx=current_step_idx,
+                    )
                     remaining_ticks = max(0, max_ticks - ticks) if max_ticks is not None else None
                     watch_status = watch_trailing_and_notify(
                         self.client,
@@ -284,6 +328,8 @@ class StepTrailingSkill:
                         notify_fn=notify,
                         logger=log,
                     )
+                    if watch_status in ("trailing_filled", "trailing_canceled", "trailing_order_failed", "stopped"):
+                        self._clear_state()
                     if watch_status in ("untracked", "max_ticks_reached"):
                         return "switched_to_trailing"
                     return watch_status
@@ -332,6 +378,15 @@ class StepTrailingSkill:
                         try:
                             fallback_resp = self.client.place_stop_loss(cfg.symbol, sz, current_sl_str)
                             algo_id = fallback_resp["data"][0]["algoId"]
+                            self._persist_state(
+                                status="sl_restored",
+                                order_type="stop_loss",
+                                algo_id=algo_id,
+                                entry_price=cfg.entry_price,
+                                size=sz,
+                                sl_price=current_sl_str,
+                                step_idx=current_step_idx,
+                            )
                             alert += f" | Đã đặt lại SL cũ (algoId={algo_id})."
                         except Exception as sl_exc:
                             alert += f" | Đặt lại SL cũ cũng LỖI: {sl_exc} — VỊ THẾ ĐANG KHÔNG CÓ SL!"
@@ -343,6 +398,15 @@ class StepTrailingSkill:
                     current_sl_price = new_sl_price
                     current_sl_str = new_sl_str
                     current_step_idx = target_idx
+                    self._persist_state(
+                        status="sl_active",
+                        order_type="stop_loss",
+                        algo_id=algo_id,
+                        entry_price=cfg.entry_price,
+                        size=sz,
+                        sl_price=current_sl_str,
+                        step_idx=current_step_idx,
+                    )
                     sl_sign = "+" if step.sl_pct > 0 else ""
                     msg = (
                         f"📈 [{cfg.symbol}] Đã dời SL bậc {current_step_idx + 1}/{len(step_targets)} "
@@ -361,6 +425,7 @@ class StepTrailingSkill:
                 _wait(stop_event, cfg.poll_interval_sec)
         except KeyboardInterrupt:
             cancel_and_notify_on_stop(self.client, cfg, algo_id, notify_fn=notify, logger=log)
+            self._clear_state()
             return "stopped"
 
         return "max_ticks_reached"
