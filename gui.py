@@ -22,6 +22,7 @@ from core.config import (
 )
 from core.notifier import notify
 from core.okx_client import OKXClient
+from core.trade_journal import format_summary_message, summarize_trades
 from skills.dca_entry import DCAEntrySkill
 from skills.partial_tp_trailing import PartialTPTrailingSkill
 from skills.step_trailing import StepTrailingSkill
@@ -327,6 +328,19 @@ class BotDashboard(tk.Tk):
         ttk.Button(btn_frame, text="💾 Lưu cấu hình", command=self._save_webhook).pack(side="left", padx=(0, 8))
         ttk.Button(btn_frame, text="🔔 Test thông báo (Chuông + Discord)", command=self._test_webhook).pack(side="left")
 
+        report_frame = ttk.Frame(f)
+        report_frame.pack(anchor="w", pady=(8, 4))
+        ttk.Button(
+            report_frame,
+            text="📊 Báo cáo ngày",
+            command=lambda: self._send_trade_summary(1, "Báo cáo ngày (24h)"),
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
+            report_frame,
+            text="📊 Báo cáo tuần",
+            command=lambda: self._send_trade_summary(7, "Báo cáo tuần (7 ngày)"),
+        ).pack(side="left")
+
         ttk.Label(
             f,
             text=(
@@ -536,6 +550,35 @@ class BotDashboard(tk.Tk):
                     pass
 
         threading.Thread(target=_do_test, daemon=True).start()
+
+    def _send_trade_summary(self, days: int, title: str) -> None:
+        url = self.webhook_var.get().strip()
+        bell = self.bell_var.get()
+        if not url:
+            messagebox.showwarning("Chưa có URL", "Vui lòng nhập Discord Webhook URL để gửi báo cáo.")
+            return
+
+        def _do_send() -> None:
+            summary = summarize_trades(days=days)
+            msg = format_summary_message(summary, title=title)
+            ok = notify(url, msg, bell_enabled=bell)
+            if ok:
+                logging.info("Đã gửi %s lên Discord (%d lệnh).", title, summary["total_trades"])
+            if not self._closing:
+                try:
+                    if ok:
+                        self.after(0, lambda: messagebox.showinfo("OKX Bot", f"Đã gửi {title} lên Discord!"))
+                    else:
+                        self.after(
+                            0,
+                            lambda: messagebox.showerror(
+                                "Lỗi Webhook", "Không gửi được báo cáo lên Discord. Kiểm tra lại URL."
+                            ),
+                        )
+                except (tk.TclError, RuntimeError):
+                    pass
+
+        threading.Thread(target=_do_send, daemon=True).start()
 
     def _stop_skill(self) -> None:
         self._stop_event.set()

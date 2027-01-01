@@ -9,6 +9,7 @@ from typing import Any
 from core.config import Config
 from core.notifier import notify
 from core.okx_client import OKXClient
+from core.trade_journal import record_trade
 
 log = logging.getLogger(__name__)
 
@@ -325,6 +326,25 @@ def notify_algo_filled(
             f"Thu về: **{proceeds_usd:,.2f} USDT** (~**{proceeds_vnd:,.0f} đ**)\n"
             f"Lời/Lỗ: {dot} **{sign}${abs(pnl_usd):,.2f}** (**{sign}{abs(pnl_vnd):,.0f} đ**){fee_note}"
         )
+        try:
+            record_trade(
+                {
+                    "symbol": cfg.symbol,
+                    "skill": getattr(cfg, "active_skill", ""),
+                    "label": label,
+                    "algo_id": algo_id,
+                    "entry_price": float(entry_dec),
+                    "sell_price": float(sell_price_dec),
+                    "size": float(qty_dec),
+                    "proceeds_usd": float(proceeds_usd),
+                    "fee_usd": float(total_fee_usd),
+                    "pnl_usd": float(pnl_usd),
+                    "pnl_vnd": float(pnl_vnd),
+                    "demo": bool(getattr(cfg, "demo", True)),
+                }
+            )
+        except Exception as exc:
+            active_log.warning("Ghi nhật ký giao dịch lỗi (bỏ qua): %s", exc)
     else:
         msg = f"✅ **[{cfg.symbol}]** Đã bán {label}! (algoId={algo_id})"
 
