@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import MagicMock, call, patch
 
 from core.config import Config
+from skills.common import notify_algo_filled
 from skills.dca_entry import DCAEntrySkill, DCAResult, parse_dca_ratios
 from skills.partial_tp_trailing import PartialTPTrailingSkill
 from skills.step_trailing import StepTrailingSkill
@@ -341,6 +342,7 @@ class TestDCAEntrySkill(unittest.TestCase):
                     dca_total_usdt=1000.0,
                     dca_ratios="50,50",
                     dca_drop_pct=1.0,
+                    sl_pct=1.5,
                 )
                 dca_res = DCAEntrySkill(client, cfg).run()
                 self.assertEqual(dca_res.status, "completed")
@@ -426,7 +428,7 @@ class TestDCAEntrySkill(unittest.TestCase):
         client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "temp_sl_early", "sCode": "0"}]}
         client.cancel_algo_order.return_value = {"code": "0", "data": [{"sCode": "0"}]}
 
-        res = DCAEntrySkill(client, _make_cfg(dca_ratios="50,50", trigger_pct=1.5, sl_pct=1.0)).run()
+        res = DCAEntrySkill(client, _make_cfg(dca_ratios="50,50", dca_drop_pct=0.8, trigger_pct=1.5, sl_pct=1.0)).run()
         self.assertEqual(res.status, "completed")
         self.assertEqual(res.filled_orders, 1)
         client.cancel_algo_order.assert_called_once_with("BTC-USDT", "temp_sl_early")
@@ -447,7 +449,7 @@ class TestDCAEntrySkill(unittest.TestCase):
         client2.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "temp_sl_stop", "sCode": "0"}]}
         client2.cancel_algo_order.return_value = {"code": "0", "data": [{"sCode": "0"}]}
 
-        res_stop = DCAEntrySkill(client2, _make_cfg(dca_ratios="50,50", sl_pct=1.0)).run(stop_event=ev)
+        res_stop = DCAEntrySkill(client2, _make_cfg(dca_ratios="50,50", dca_drop_pct=0.8, sl_pct=1.0)).run(stop_event=ev)
         self.assertEqual(res_stop.status, "stopped")
         client2.cancel_algo_order.assert_called_once_with("BTC-USDT", "temp_sl_stop")
         self.assertIn("temp_sl_stop", mock_notify.call_args_list[-1].args[1])
@@ -465,17 +467,93 @@ class TestDCAEntrySkill(unittest.TestCase):
         self.assertEqual(res.status, "completed")
         client.place_stop_loss.assert_not_called()
 
-        # 2) Giá rơi chạm SL tạm và trạng thái là effective -> dừng an toàn với sl_filled
+        # 2) Giá rơi chạm SL tạm và trạng thái là effective -> dừng an toàn với sl_filled & gọi notify_algo_filled
         client2 = MagicMock()
-        client2.get_last_price.side_effect = [50000.0, 49400.0]
+        client2.get_last_price.side_effect = [50000.0, 49200.0]
         client2.place_market_buy.return_value = {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]}
         client2.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "temp_sl_hit", "sCode": "0"}]}
         client2.get_algo_order_state.return_value = "effective"
-        res_sl = DCAEntrySkill(client2, _make_cfg(dca_ratios="50,50", dca_drop_pct=2.0, sl_pct=1.0)).run()
+        client2.get_algo_order.return_value = {"algoId": "temp_sl_hit", "actualPx": "49200", "actualSz": "0.01"}
+        with patch("skills.dca_entry.notify_algo_filled", wraps=notify_algo_filled) as spy_notify_filled:
+            res_sl = DCAEntrySkill(client2, _make_cfg(dca_ratios="50,50", dca_drop_pct=1.0, sl_pct=1.5)).run()
         self.assertEqual(res_sl.status, "sl_filled")
         self.assertEqual(res_sl.filled_orders, 1)
         client2.place_market_buy.assert_called_once()
-        self.assertIn("SL tạm DCA", mock_notify.call_args_list[-1].args[1])
+        spy_notify_filled.assert_called_once()
+        final_msg = mock_notify.call_args_list[-1].args[1]
+        self.assertIn("SL tạm DCA", final_msg)
+        self.assertIn("🔴", final_msg)
+        self.assertIn("**49,200 USDT**", final_msg)
+        # cost=500, gross=492, dca_enabled=True -> buy_fee=0, sell_fee=0.492 -> proceeds=491.51, pnl=-$8.49
+        self.assertIn("**491.51 USDT**", final_msg)
+        self.assertIn("**-$8.49**", final_msg)
+        self.assertIn("đ**", final_msg)
+        self.assertIn("đã trừ phí ~$0.49", final_msg)
+
+    @patch("skills.dca_entry.notify")
+    def test_temp_sl_skipped_when_temp_sl_price_gte_next_target_price(self, mock_notify: MagicMock) -> None:
+        # 1) DCA_DROP_PCT (1.5%) >= SL_PCT (1.0%) -> temp_sl (49500) >= next_target (49250) -> skip SL tạm
+        client = MagicMock()
+        client.get_last_price.side_effect = [50000.0, 49250.0]
+        client.place_market_buy.side_effect = [
+            {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]},
+            {"code": "0", "data": [{"ordId": "b2", "sCode": "0"}]},
+        ]
+        cfg = _make_cfg(dca_ratios="50,50", dca_drop_pct=1.5, sl_pct=1.0)
+        with self.assertLogs("skills.dca_entry", level="WARNING") as logs:
+            res = DCAEntrySkill(client, cfg).run()
+
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(res.filled_orders, 2)
+        client.place_stop_loss.assert_not_called()
+        self.assertTrue(any("Bỏ qua đặt SL tạm DCA" in line for line in logs.output))
+        self.assertIn("Bỏ qua SL tạm", mock_notify.call_args_list[0].args[1])
+
+        # 2) DCA 3 nhịp (SL_PCT=1.2%, DCA_DROP_PCT=1.0%):
+        #    - Nhịp 1 @ 50000: next_target=49500, temp_sl=49400 < 49500 -> ĐẶT SL tạm
+        #    - Nhịp 2 @ 49500: avg=49748.74, next_target=49005, temp_sl=49151.75 >= 49005 -> BỎ QUA SL tạm
+        mock_notify.reset_mock()
+        client2 = MagicMock()
+        client2.get_last_price.side_effect = [50000.0, 49500.0, 49005.0]
+        client2.place_market_buy.side_effect = [
+            {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]},
+            {"code": "0", "data": [{"ordId": "b2", "sCode": "0"}]},
+            {"code": "0", "data": [{"ordId": "b3", "sCode": "0"}]},
+        ]
+        client2.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "temp_sl_1", "sCode": "0"}]}
+        client2.cancel_algo_order.return_value = {"code": "0", "data": [{"sCode": "0"}]}
+        cfg3 = _make_cfg(dca_ratios="30,30,40", dca_drop_pct=1.0, sl_pct=1.2)
+        with self.assertLogs("skills.dca_entry", level="WARNING") as logs2:
+            res3 = DCAEntrySkill(client2, cfg3).run()
+
+        self.assertEqual(res3.status, "completed")
+        self.assertEqual(res3.filled_orders, 3)
+        client2.place_stop_loss.assert_called_once()
+        client2.cancel_algo_order.assert_called_once_with("BTC-USDT", "temp_sl_1")
+        self.assertTrue(any("Bỏ qua đặt SL tạm DCA" in line for line in logs2.output))
+        self.assertIn("Bỏ qua SL tạm", mock_notify.call_args_list[1].args[1])
+
+    @patch("skills.dca_entry.notify")
+    def test_temp_sl_place_error_sends_discord_alert(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.get_last_price.side_effect = [50000.0, 49600.0]
+        client.place_market_buy.side_effect = [
+            {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]},
+            {"code": "0", "data": [{"ordId": "b2", "sCode": "0"}]},
+        ]
+        client.place_stop_loss.side_effect = RuntimeError("OKX 51008 insufficient balance")
+
+        cfg = _make_cfg(dca_ratios="50,50", dca_drop_pct=0.8, sl_pct=1.5)
+        res = DCAEntrySkill(client, cfg).run()
+
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(res.filled_orders, 2)
+        client.place_stop_loss.assert_called_once()
+        sent_messages = [c.args[1] for c in mock_notify.call_args_list]
+        self.assertTrue(
+            any("Đặt SL tạm bảo vệ DCA" in m and "KHÔNG có SL bảo vệ" in m for m in sent_messages),
+            f"Expected Discord alert on _place_temp_sl failure, got: {sent_messages}",
+        )
 
     def test_parse_dca_ratios_validation(self) -> None:
         self.assertEqual(parse_dca_ratios("30,30,40"), [30.0, 30.0, 40.0])

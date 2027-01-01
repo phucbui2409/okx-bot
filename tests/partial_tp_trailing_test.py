@@ -64,6 +64,8 @@ class TestPartialTPTrailingSkill(unittest.TestCase):
 
     @patch("skills.partial_tp_trailing.notify")
     def test_detects_sl_filled_when_price_drops(self, mock_notify: MagicMock) -> None:
+        from skills.common import notify_algo_filled
+
         for state in ("effective", "canceled", "order_failed"):
             with self.subTest(state=state):
                 mock_notify.reset_mock()
@@ -72,7 +74,8 @@ class TestPartialTPTrailingSkill(unittest.TestCase):
                 client.get_last_price.return_value = 49400.0
                 client.get_algo_order_state.return_value = state
 
-                result = PartialTPTrailingSkill(client, _make_cfg()).run()
+                with patch("skills.partial_tp_trailing.notify_algo_filled", wraps=notify_algo_filled) as spy_filled:
+                    result = PartialTPTrailingSkill(client, _make_cfg()).run()
 
                 self.assertEqual(result, "sl_filled")
                 client.get_algo_order_state.assert_called_once_with("sl1")
@@ -80,6 +83,10 @@ class TestPartialTPTrailingSkill(unittest.TestCase):
                 client.place_market_sell.assert_not_called()
                 client.place_trailing_stop.assert_not_called()
                 self.assertEqual(mock_notify.call_count, 2)
+                if state == "effective":
+                    spy_filled.assert_called_once()
+                    self.assertIsInstance(spy_filled.call_args.args[3], str)
+                    self.assertEqual(spy_filled.call_args.args[3], "0.02")
 
     @patch("skills.partial_tp_trailing.notify")
     def test_stops_safely_if_cancel_sl_fails(self, mock_notify: MagicMock) -> None:

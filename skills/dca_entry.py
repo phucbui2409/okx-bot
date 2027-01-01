@@ -15,6 +15,7 @@ from skills.common import (
     _wait,
     extract_algo_id,
     fetch_instrument_filters,
+    notify_algo_filled,
     parse_decimal,
     round_to_step,
     step_decimals,
@@ -203,16 +204,17 @@ class DCAEntrySkill:
         self,
         total_base_size: Decimal,
         avg_price: float,
+        next_target_price: float | None,
         tick_sz: Decimal | None,
         lot_sz: Decimal | None,
         min_sz: Decimal | None,
-    ) -> tuple[str, float, str]:
+    ) -> tuple[str, float, str, str, str]:
         cfg = self.cfg
         if not (math.isfinite(cfg.sl_pct) and 0 < cfg.sl_pct < 100):
-            return "", 0.0, ""
+            return "", 0.0, "", "", ""
         place_fn = getattr(self.client, "place_stop_loss", None)
         if not callable(place_fn):
-            return "", 0.0, ""
+            return "", 0.0, "", "", ""
 
         px_decimals = step_decimals(tick_sz)
         sz_decimals = step_decimals(lot_sz)
@@ -220,7 +222,7 @@ class DCAEntrySkill:
         sl_price_dec = round_to_step(_calc_price(avg_price, -cfg.sl_pct), tick_sz)
         if sl_size_dec <= 0 or sl_price_dec <= 0:
             log.warning("Bỏ qua đặt SL tạm DCA: số lượng hoặc giá SL sau làm tròn <= 0")
-            return "", 0.0, ""
+            return "", 0.0, "", "", ""
         if min_sz is not None and sl_size_dec < min_sz:
             log.warning(
                 "Bỏ qua đặt SL tạm DCA: số lượng %s < minSz (%s) của %s",
@@ -228,21 +230,48 @@ class DCAEntrySkill:
                 _fmt_num(min_sz),
                 cfg.symbol,
             )
-            return "", 0.0, ""
+            return "", 0.0, "", "", ""
 
         sz_str = _fmt_num(sl_size_dec, max_decimals=sz_decimals)
         sl_str = _fmt_num(sl_price_dec, max_decimals=px_decimals)
+        if next_target_price is not None and sl_price_dec >= Decimal(str(next_target_price)):
+            next_str = _fmt_num(next_target_price)
+            log.warning(
+                "Bỏ qua đặt SL tạm DCA cho %s: giá SL tạm (%s) >= giá mua DCA tiếp theo (%s) "
+                "(SL_PCT=%s%%, DCA_DROP_PCT=%s%%)",
+                cfg.symbol,
+                sl_str,
+                next_str,
+                _fmt_num(cfg.sl_pct),
+                _fmt_num(cfg.dca_drop_pct),
+            )
+            sl_note = f"\n⚠️ Bỏ qua SL tạm: giá SL (**{sl_str}**) >= nhịp DCA tiếp theo (**{next_str}**)"
+            return "", 0.0, "", "", sl_note
+
         try:
             resp = place_fn(cfg.symbol, sz_str, sl_str)
         except Exception as exc:
-            log.warning("Đặt SL tạm bảo vệ DCA (sz=%s, sl=%s) lỗi: %s", sz_str, sl_str, exc)
-            return "", 0.0, ""
+            alert = (
+                f"⚠️ **[{cfg.symbol}]** Đặt SL tạm bảo vệ DCA (sz={sz_str}, sl={sl_str}) LỖI: {exc} "
+                f"— vị thế tạm thời KHÔNG có SL bảo vệ!"
+            )
+            log.warning(alert)
+            notify(cfg.discord_webhook_url, alert, bell_enabled=cfg.bell_enabled)
+            return "", 0.0, "", "", ""
 
         algo_id = extract_algo_id(resp)
         if not algo_id:
-            return "", 0.0, ""
+            if isinstance(resp, dict):
+                alert = (
+                    f"⚠️ **[{cfg.symbol}]** Đặt SL tạm bảo vệ DCA (sz={sz_str}, sl={sl_str}) "
+                    f"không nhận được algoId: {resp} — vị thế tạm thời KHÔNG có SL bảo vệ!"
+                )
+                log.warning(alert)
+                notify(cfg.discord_webhook_url, alert, bell_enabled=cfg.bell_enabled)
+            return "", 0.0, "", "", ""
         log.info("DCA temp SL placed | algoId=%s sz=%s triggerPx=%s", algo_id, sz_str, sl_str)
-        return algo_id, float(sl_price_dec), sl_str
+        sl_line = f"\n🛡️ SL tạm bảo vệ: **{sl_str}** (*-{_fmt_num(cfg.sl_pct)}%*)"
+        return algo_id, float(sl_price_dec), sl_str, sz_str, sl_line
 
     def _cancel_temp_sl(self, temp_sl_algo_id: str) -> tuple[bool, str]:
         if not temp_sl_algo_id:
@@ -334,6 +363,7 @@ class DCAEntrySkill:
         fills: list[tuple[float, float, float]] = []
         temp_sl_algo_id = ""
         temp_sl_price = 0.0
+        temp_sl_sz = ""
 
         try:
             while filled_orders < total_orders and (max_ticks is None or ticks < max_ticks):
@@ -375,8 +405,20 @@ class DCAEntrySkill:
                             total_base_size,
                             fills,
                         )
+                        if sl_state == "effective":
+                            notify_algo_filled(
+                                self.client,
+                                cfg,
+                                temp_sl_algo_id,
+                                temp_sl_sz or _fmt_num(total_base_size),
+                                res.avg_entry_price,
+                                label=f"SL tạm DCA ({filled_orders}/{total_orders} nhịp)",
+                                notify_fn=notify,
+                                logger=log,
+                            )
+                            return res
                         msg = (
-                            f"🛑 [{cfg.symbol}] Lệnh SL tạm DCA đã kết thúc (trạng thái={sl_state}, "
+                            f"🛑 **[{cfg.symbol}]** Lệnh SL tạm DCA đã kết thúc (trạng thái={sl_state}, "
                             f"algoId={temp_sl_algo_id}) tại giá ~{_fmt_num(last_price)}! "
                             f"Đã mua {filled_orders}/{total_orders} nhịp — dừng DCA an toàn."
                         )
@@ -408,6 +450,7 @@ class DCAEntrySkill:
                                 return res
                             temp_sl_algo_id = ""
                             temp_sl_price = 0.0
+                            temp_sl_sz = ""
 
                         res = _build_result(
                             "completed",
@@ -459,6 +502,7 @@ class DCAEntrySkill:
                             return res
                         temp_sl_algo_id = ""
                         temp_sl_price = 0.0
+                        temp_sl_sz = ""
 
                     try:
                         buy_resp = self.client.place_market_buy(cfg.symbol, quote_str)
@@ -502,14 +546,9 @@ class DCAEntrySkill:
                         next_target_price = _calc_price(fill_price, -cfg.dca_drop_pct)
                         sl_line = ""
                         if use_temp_sl:
-                            temp_sl_algo_id, temp_sl_price, temp_sl_str = self._place_temp_sl(
-                                total_base_size, avg_now, tick_sz, lot_sz, min_sz
+                            temp_sl_algo_id, temp_sl_price, _temp_sl_str, temp_sl_sz, sl_line = self._place_temp_sl(
+                                total_base_size, avg_now, next_target_price, tick_sz, lot_sz, min_sz
                             )
-                            if temp_sl_algo_id:
-                                sl_line = (
-                                    f"\n🛡️ SL tạm bảo vệ: **{temp_sl_str}** "
-                                    f"(*-{_fmt_num(cfg.sl_pct)}%*)"
-                                )
                         msg = (
                             f"🛒 **[{cfg.symbol}]** Đã mua DCA nhịp *{filled_orders}/{total_orders}*!\n"
                             f"Chi: 🔴 {quote_str} USDT | Giá khớp ~{_fmt_num(fill_price)} | "

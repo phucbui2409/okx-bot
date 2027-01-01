@@ -252,6 +252,17 @@ def _resolve_trailing_execution(
     return sell_price_dec, order_info, algo_info
 
 
+def _to_fee_rate(pct: Any) -> Decimal:
+    if (
+        isinstance(pct, (int, float, Decimal))
+        and not isinstance(pct, bool)
+        and math.isfinite(float(pct))
+        and float(pct) > 0
+    ):
+        return Decimal(str(pct)) / Decimal(100)
+    return Decimal(0)
+
+
 def notify_algo_filled(
     client: OKXClient,
     cfg: Config,
@@ -261,6 +272,7 @@ def notify_algo_filled(
     label: str = "Trailing Stop",
     usd_vnd: float = DEFAULT_USD_VND,
     fee_pct: float = DEFAULT_SPOT_FEE_PCT,
+    buy_fee_pct: float | None = None,
     notify_fn: Callable[..., bool] | None = None,
     logger: logging.Logger | None = None,
 ) -> None:
@@ -270,11 +282,13 @@ def notify_algo_filled(
     sell_size_dec = parse_decimal(sell_size_str)
     entry_dec = parse_decimal(entry_price)
     usd_vnd_dec = parse_decimal(usd_vnd)
-    fee_rate = (
-        Decimal(str(fee_pct)) / Decimal(100)
-        if isinstance(fee_pct, (int, float, Decimal)) and not isinstance(fee_pct, bool) and math.isfinite(float(fee_pct)) and float(fee_pct) > 0
-        else Decimal(0)
+    sell_fee_rate = _to_fee_rate(fee_pct)
+    effective_buy_fee_pct = (
+        (0.0 if getattr(cfg, "dca_enabled", False) else fee_pct)
+        if buy_fee_pct is None
+        else buy_fee_pct
     )
+    buy_fee_rate = _to_fee_rate(effective_buy_fee_pct)
 
     sell_price_dec, order_info, algo_info = _resolve_trailing_execution(client, cfg, algo_id, active_log)
     actual_size_dec = _extract_positive_decimal(order_info, "accFillSz") or _extract_positive_decimal(
@@ -294,8 +308,8 @@ def notify_algo_filled(
         actual_sell_fee = _resolve_sell_fee_usd(order_info, cfg.symbol, sell_price_dec)
         if actual_sell_fee is None:
             actual_sell_fee = _resolve_sell_fee_usd(algo_info, cfg.symbol, sell_price_dec)
-        sell_fee_usd = actual_sell_fee if actual_sell_fee is not None else gross_proceeds_usd * fee_rate
-        buy_fee_usd = cost_usd * fee_rate
+        sell_fee_usd = actual_sell_fee if actual_sell_fee is not None else gross_proceeds_usd * sell_fee_rate
+        buy_fee_usd = cost_usd * buy_fee_rate
         total_fee_usd = buy_fee_usd + sell_fee_usd
 
         proceeds_usd = gross_proceeds_usd - sell_fee_usd
@@ -328,6 +342,7 @@ def watch_trailing_and_notify(
     max_ticks: int | None = None,
     usd_vnd: float = DEFAULT_USD_VND,
     fee_pct: float = DEFAULT_SPOT_FEE_PCT,
+    buy_fee_pct: float | None = None,
     notify_fn: Callable[..., bool] | None = None,
     logger: logging.Logger | None = None,
 ) -> str:
@@ -337,14 +352,6 @@ def watch_trailing_and_notify(
 
     send_notify = notify_fn or notify
     active_log = logger or log
-    sell_size_dec = parse_decimal(sell_size_str)
-    entry_dec = parse_decimal(entry_price)
-    usd_vnd_dec = parse_decimal(usd_vnd)
-    fee_rate = (
-        Decimal(str(fee_pct)) / Decimal(100)
-        if isinstance(fee_pct, (int, float, Decimal)) and not isinstance(fee_pct, bool) and math.isfinite(float(fee_pct)) and float(fee_pct) > 0
-        else Decimal(0)
-    )
 
     ticks = 0
     try:
@@ -369,48 +376,19 @@ def watch_trailing_and_notify(
                 return "untracked"
 
             if state == "effective":
-                sell_price_dec, order_info, algo_info = _resolve_trailing_execution(
-                    client, cfg, trailing_algo_id, active_log
+                notify_algo_filled(
+                    client,
+                    cfg,
+                    trailing_algo_id,
+                    sell_size_str,
+                    entry_price,
+                    label="Trailing Stop",
+                    usd_vnd=usd_vnd,
+                    fee_pct=fee_pct,
+                    buy_fee_pct=buy_fee_pct,
+                    notify_fn=send_notify,
+                    logger=active_log,
                 )
-                actual_size_dec = _extract_positive_decimal(order_info, "accFillSz") or _extract_positive_decimal(
-                    algo_info, "actualSz"
-                )
-                qty_dec = actual_size_dec if actual_size_dec is not None else sell_size_dec
-
-                if (
-                    sell_price_dec is not None
-                    and qty_dec is not None
-                    and qty_dec > 0
-                    and entry_dec is not None
-                    and usd_vnd_dec is not None
-                ):
-                    cost_usd = entry_dec * qty_dec
-                    gross_proceeds_usd = sell_price_dec * qty_dec
-                    actual_sell_fee = _resolve_sell_fee_usd(order_info, cfg.symbol, sell_price_dec)
-                    if actual_sell_fee is None:
-                        actual_sell_fee = _resolve_sell_fee_usd(algo_info, cfg.symbol, sell_price_dec)
-                    sell_fee_usd = actual_sell_fee if actual_sell_fee is not None else gross_proceeds_usd * fee_rate
-                    buy_fee_usd = cost_usd * fee_rate
-                    total_fee_usd = buy_fee_usd + sell_fee_usd
-
-                    proceeds_usd = gross_proceeds_usd - sell_fee_usd
-                    proceeds_vnd = proceeds_usd * usd_vnd_dec
-                    pnl_usd = (gross_proceeds_usd - cost_usd) - total_fee_usd
-                    pnl_vnd = pnl_usd * usd_vnd_dec
-                    dot = "🟢" if pnl_usd >= 0 else "🔴"
-                    sign = "+" if pnl_usd >= 0 else "-"
-                    fee_note = f" (đã trừ phí ~${total_fee_usd:,.2f})" if total_fee_usd > 0 else ""
-                    msg = (
-                        f"✅ **[{cfg.symbol}]** Đã bán Trailing Stop!\n"
-                        f"Giá bán: **{_fmt_price(sell_price_dec)} USDT** | "
-                        f"Thu về: **{proceeds_usd:,.2f} USDT** (~**{proceeds_vnd:,.0f} đ**)\n"
-                        f"Lời/Lỗ: {dot} **{sign}${abs(pnl_usd):,.2f}** (**{sign}{abs(pnl_vnd):,.0f} đ**){fee_note}"
-                    )
-                else:
-                    msg = f"✅ **[{cfg.symbol}]** Đã bán Trailing Stop! (algoId={trailing_algo_id})"
-
-                active_log.info(msg)
-                send_notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
                 return "trailing_filled"
 
             if state in ("canceled", "order_failed"):

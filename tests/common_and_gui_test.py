@@ -10,7 +10,12 @@ from unittest.mock import MagicMock, patch
 
 from core.config import Config, load_config
 import gui
-from skills.common import fetch_instrument_filters, round_to_step, watch_trailing_and_notify
+from skills.common import (
+    fetch_instrument_filters,
+    notify_algo_filled,
+    round_to_step,
+    watch_trailing_and_notify,
+)
 from skills.dca_entry import DCAResult
 from skills.partial_tp_trailing import PartialTPTrailingSkill
 from skills.step_trailing import StepTrailingSkill
@@ -461,6 +466,118 @@ class TestCommonConfigAndGui(unittest.TestCase):
         )
         base.update(overrides)
         return Config(**base)
+
+    @patch("skills.common.notify")
+    def test_notify_algo_filled_profit_loss_vnd_bold_and_no_double_buy_fee(
+        self, mock_notify: MagicMock
+    ) -> None:
+        # 1) Lời -> chấm 🟢, in đậm **, quy đổi VNĐ, trừ phí 2 chiều khi dca_enabled=False
+        client_profit = MagicMock()
+        client_profit.get_last_price.return_value = 51000.0
+        cfg_manual = self._make_trailing_cfg(dca_enabled=False)
+
+        notify_algo_filled(
+            client_profit,
+            cfg_manual,
+            algo_id="sl_profit",
+            sell_size_str="0.02",
+            entry_price=50000.0,
+            label="Stop-Loss",
+            usd_vnd=25800.0,
+            fee_pct=0.10,
+        )
+        msg_profit = mock_notify.call_args.args[1]
+        self.assertIn("Đã bán Stop-Loss!", msg_profit)
+        self.assertIn("🟢", msg_profit)
+        self.assertNotIn("🔴", msg_profit)
+        self.assertIn("**51,000 USDT**", msg_profit)
+        self.assertIn("**1,018.98 USDT**", msg_profit)
+        self.assertIn("**26,289,684 đ**", msg_profit)
+        self.assertIn("**+$17.98**", msg_profit)
+        self.assertIn("**+463,884 đ**", msg_profit)
+        self.assertIn("đã trừ phí ~$2.02", msg_profit)
+
+        # 2) Lỗ -> chấm 🔴, in đậm **, quy đổi VNĐ
+        mock_notify.reset_mock()
+        client_loss = MagicMock()
+        client_loss.get_last_price.return_value = 49000.0
+        notify_algo_filled(
+            client_loss,
+            cfg_manual,
+            algo_id="sl_loss",
+            sell_size_str="0.02",
+            entry_price=50000.0,
+            label="Stop-Loss",
+            usd_vnd=25800.0,
+            fee_pct=0.10,
+        )
+        msg_loss = mock_notify.call_args.args[1]
+        self.assertIn("🔴", msg_loss)
+        self.assertNotIn("🟢", msg_loss)
+        self.assertIn("**49,000 USDT**", msg_loss)
+        self.assertIn("**979.02 USDT**", msg_loss)
+        self.assertIn("**25,258,716 đ**", msg_loss)
+        self.assertIn("**-$21.98**", msg_loss)
+        self.assertIn("**-567,084 đ**", msg_loss)
+        self.assertIn("đã trừ phí ~$1.98", msg_loss)
+
+        # 3) dca_enabled=True -> buy_fee_pct=0.0 tự động, KHÔNG tính đôi phí mua (~0.10%)
+        mock_notify.reset_mock()
+        cfg_dca = self._make_trailing_cfg(dca_enabled=True)
+        notify_algo_filled(
+            client_profit,
+            cfg_dca,
+            algo_id="sl_dca",
+            sell_size_str="0.02",
+            entry_price=50000.0,
+            label="Stop-Loss",
+            usd_vnd=25800.0,
+            fee_pct=0.10,
+        )
+        msg_dca = mock_notify.call_args.args[1]
+        # gross=1020, cost=1000, buy_fee=0.00, sell_fee=1.02 -> pnl = +18.98 (+489,684 đ)
+        self.assertIn("🟢", msg_dca)
+        self.assertIn("**1,018.98 USDT**", msg_dca)
+        self.assertIn("**+$18.98**", msg_dca)
+        self.assertIn("**+489,684 đ**", msg_dca)
+        self.assertIn("đã trừ phí ~$1.02", msg_dca)
+
+        # 4) Truyền tường minh buy_fee_pct=0.0 khi dca_enabled=False -> cũng không tính phí mua
+        mock_notify.reset_mock()
+        notify_algo_filled(
+            client_profit,
+            cfg_manual,
+            algo_id="sl_nobuyfee",
+            sell_size_str="0.02",
+            entry_price=50000.0,
+            label="Stop-Loss",
+            usd_vnd=25800.0,
+            fee_pct=0.10,
+            buy_fee_pct=0.0,
+        )
+        msg_no_buy_fee = mock_notify.call_args.args[1]
+        self.assertIn("**+$18.98**", msg_no_buy_fee)
+        self.assertIn("đã trừ phí ~$1.02", msg_no_buy_fee)
+
+        # 5) watch_trailing_and_notify gọi notify_algo_filled trực tiếp và cũng không tính đôi phí mua khi dca_enabled=True
+        mock_notify.reset_mock()
+        client_tr = MagicMock()
+        client_tr.get_algo_order_state.return_value = "effective"
+        client_tr.get_last_price.return_value = 51000.0
+        status = watch_trailing_and_notify(
+            client_tr,
+            cfg_dca,
+            trailing_algo_id="tr_dca",
+            sell_size_str="0.02",
+            entry_price=50000.0,
+            usd_vnd=25800.0,
+            fee_pct=0.10,
+        )
+        self.assertEqual(status, "trailing_filled")
+        msg_tr_dca = mock_notify.call_args.args[1]
+        self.assertIn("Đã bán Trailing Stop!", msg_tr_dca)
+        self.assertIn("**+$18.98**", msg_tr_dca)
+        self.assertIn("đã trừ phí ~$1.02", msg_tr_dca)
 
     @patch("skills.common.notify")
     def test_watch_trailing_and_notify_profit_green_bold_and_vnd(self, mock_notify: MagicMock) -> None:

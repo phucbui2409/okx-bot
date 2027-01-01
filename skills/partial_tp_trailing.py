@@ -180,7 +180,7 @@ class PartialTPTrailingSkill:
                             self.client,
                             cfg,
                             algo_id,
-                            total_sz,
+                            sz_total,
                             cfg.entry_price,
                             label="Stop-Loss",
                             notify_fn=notify,
