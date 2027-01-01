@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 from datetime import datetime, timezone
 from typing import Any
 
@@ -123,6 +124,36 @@ class OKXClient:
             resp = self._client.get(path, headers=headers)
         data = self._handle_response(resp, "get_last_price")
         return float(data["data"][0]["last"])
+
+    def get_candles(
+        self,
+        inst_id: str,
+        bar: str = "15m",
+        limit: int = 100,
+        closed_only: bool = True,
+    ) -> list[float]:
+        if limit <= 0:
+            raise ValueError("limit phải > 0")
+        path = f"/api/v5/market/candles?instId={inst_id}&bar={bar}&limit={limit}"
+        headers = {"x-simulated-trading": "1"} if self.demo else {}
+        try:
+            resp = self._client.get(path, headers=headers)
+        except self._TRANSIENT_PRICE_ERRORS:
+            self.reset_client()
+            resp = self._client.get(path, headers=headers)
+        data = self._handle_response(resp, "get_candles")
+        by_ts: dict[int, float] = {}
+        for row in data["data"]:
+            if not isinstance(row, (list, tuple)) or len(row) < 5:
+                continue
+            if closed_only and len(row) > 8 and str(row[8]) == "0":
+                continue
+            ts = int(row[0])
+            close = float(row[4])
+            if not math.isfinite(close) or close <= 0:
+                continue
+            by_ts[ts] = close
+        return [by_ts[ts] for ts in sorted(by_ts)]
 
     def get_instrument_filters(self, inst_id: str) -> dict[str, str]:
         cached = self._instrument_filters_cache.get(inst_id)

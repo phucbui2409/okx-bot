@@ -277,6 +277,74 @@ class TestOKXClient(unittest.TestCase):
         finally:
             client.close()
 
+    def test_get_candles_filters_unconfirmed_and_sorts_old_to_new(self) -> None:
+        client = OKXClient("k", "secret", "p", demo=True)
+        try:
+            rows = [
+                ["3000", "102", "104", "101", "103.5", "10", "10", "1000", "0"],  # nến đang chạy
+                ["2000", "101", "103", "100", "102.0", "10", "10", "1000", "1"],
+                ["1000", "100", "102", "99", "101.25", "10", "10", "1000", "1"],
+            ]
+
+            def fake_get(path: str, headers: dict[str, str]) -> httpx.Response:
+                req = httpx.Request("GET", f"https://www.okx.com{path}", headers=headers)
+                return httpx.Response(200, request=req, json={"code": "0", "data": rows})
+
+            mock_get = MagicMock(side_effect=fake_get)
+            client._client.get = mock_get
+
+            closed = client.get_candles("BTC-USDT", bar="15m", limit=50, closed_only=True)
+            self.assertEqual(closed, [101.25, 102.0])
+            mock_get.assert_called_with(
+                "/api/v5/market/candles?instId=BTC-USDT&bar=15m&limit=50",
+                headers={"x-simulated-trading": "1"},
+            )
+
+            all_candles = client.get_candles("BTC-USDT", bar="15m", limit=50, closed_only=False)
+            self.assertEqual(all_candles, [101.25, 102.0, 103.5])
+
+            with self.assertRaises(ValueError):
+                client.get_candles("BTC-USDT", limit=0)
+        finally:
+            client.close()
+
+    def test_get_candles_resets_client_and_retries_once_on_transient_error(self) -> None:
+        client = OKXClient("k", "secret", "p", demo=False)
+        try:
+            old_client = MagicMock()
+            old_client.get.side_effect = httpx.RemoteProtocolError("Server disconnected")
+
+            req = httpx.Request("GET", "https://www.okx.com/api/v5/market/candles?instId=BTC-USDT&bar=15m&limit=100")
+            ok_resp = httpx.Response(
+                200,
+                request=req,
+                json={
+                    "code": "0",
+                    "data": [
+                        ["2000", "100", "102", "99", "101.5", "1", "1", "100", "1"],
+                        ["1000", "99", "101", "98", "100.0", "1", "1", "100", "1"],
+                    ],
+                },
+            )
+            new_client = MagicMock()
+            new_client.get.return_value = ok_resp
+
+            client._client.close()
+            client._client = old_client
+            client._new_client = MagicMock(return_value=new_client)
+
+            closes = client.get_candles("BTC-USDT")
+
+            self.assertEqual(closes, [100.0, 101.5])
+            old_client.close.assert_called_once()
+            client._new_client.assert_called_once()
+            new_client.get.assert_called_once_with(
+                "/api/v5/market/candles?instId=BTC-USDT&bar=15m&limit=100",
+                headers={},
+            )
+        finally:
+            client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

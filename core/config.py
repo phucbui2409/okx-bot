@@ -9,6 +9,12 @@ DEFAULT_DCA_RATIOS = "50,50"
 DEFAULT_DCA_DROP_PCT = 0.8
 DEFAULT_TRIGGER_PCT = 4.0
 DEFAULT_CALLBACK_PCT = 0.8
+DEFAULT_TREND_TIMEFRAME = "15m"
+DEFAULT_TREND_EMA_FAST = 9
+DEFAULT_TREND_EMA_SLOW = 21
+DEFAULT_TREND_RSI_PERIOD = 14
+DEFAULT_TREND_RSI_MIN = 35.0
+DEFAULT_TREND_RSI_MAX = 68.0
 
 
 def _load_dotenv(env_path: Path, override: bool = False) -> None:
@@ -47,6 +53,13 @@ class Config:
     dca_total_usdt: float = 0.0
     dca_ratios: str = DEFAULT_DCA_RATIOS
     dca_drop_pct: float = DEFAULT_DCA_DROP_PCT
+    trend_filter_enabled: bool = False
+    trend_timeframe: str = DEFAULT_TREND_TIMEFRAME
+    trend_ema_fast: int = DEFAULT_TREND_EMA_FAST
+    trend_ema_slow: int = DEFAULT_TREND_EMA_SLOW
+    trend_rsi_period: int = DEFAULT_TREND_RSI_PERIOD
+    trend_rsi_min: float = DEFAULT_TREND_RSI_MIN
+    trend_rsi_max: float = DEFAULT_TREND_RSI_MAX
 
 
 def load_config(env_file: str | Path | None = None, override: bool = False) -> Config:
@@ -73,4 +86,13 @@ def load_config(env_file: str | Path | None = None, override: bool = False) -> C
         dca_total_usdt=float(os.environ.get("DCA_TOTAL_USDT", "") or "0"),
         dca_ratios=os.environ.get("DCA_RATIOS", DEFAULT_DCA_RATIOS).strip() or DEFAULT_DCA_RATIOS,
         dca_drop_pct=float(os.environ.get("DCA_DROP_PCT", str(DEFAULT_DCA_DROP_PCT)) or str(DEFAULT_DCA_DROP_PCT)),
+        trend_filter_enabled=os.environ.get("TREND_FILTER_ENABLED", "0") == "1",
+        trend_timeframe=os.environ.get("TREND_TIMEFRAME", DEFAULT_TREND_TIMEFRAME).strip() or DEFAULT_TREND_TIMEFRAME,
+        trend_ema_fast=int(os.environ.get("TREND_EMA_FAST", str(DEFAULT_TREND_EMA_FAST)) or str(DEFAULT_TREND_EMA_FAST)),
+        trend_ema_slow=int(os.environ.get("TREND_EMA_SLOW", str(DEFAULT_TREND_EMA_SLOW)) or str(DEFAULT_TREND_EMA_SLOW)),
+        trend_rsi_period=int(
+            os.environ.get("TREND_RSI_PERIOD", str(DEFAULT_TREND_RSI_PERIOD)) or str(DEFAULT_TREND_RSI_PERIOD)
+        ),
+        trend_rsi_min=float(os.environ.get("TREND_RSI_MIN", str(DEFAULT_TREND_RSI_MIN)) or str(DEFAULT_TREND_RSI_MIN)),
+        trend_rsi_max=float(os.environ.get("TREND_RSI_MAX", str(DEFAULT_TREND_RSI_MAX)) or str(DEFAULT_TREND_RSI_MAX)),
     )

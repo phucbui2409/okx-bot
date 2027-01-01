@@ -11,6 +11,12 @@ from core.config import (
     DEFAULT_DCA_DROP_PCT,
     DEFAULT_DCA_RATIOS,
     DEFAULT_ENV_PATH,
+    DEFAULT_TREND_EMA_FAST,
+    DEFAULT_TREND_EMA_SLOW,
+    DEFAULT_TREND_RSI_MAX,
+    DEFAULT_TREND_RSI_MIN,
+    DEFAULT_TREND_RSI_PERIOD,
+    DEFAULT_TREND_TIMEFRAME,
     Config,
     load_config,
 )
@@ -19,6 +25,7 @@ from core.okx_client import OKXClient
 from skills.dca_entry import DCAEntrySkill
 from skills.partial_tp_trailing import PartialTPTrailingSkill
 from skills.step_trailing import StepTrailingSkill
+from skills.trend_filter import SUPPORTED_TIMEFRAMES, TrendFilterSkill
 
 MAX_LOG_LINES = 500
 DEFAULT_LOG_PATH = DEFAULT_ENV_PATH.parent / "logs" / "bot.log"
@@ -106,8 +113,8 @@ class BotDashboard(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("OKX Bot — Bảng điều khiển")
-        self.geometry("640x700")
-        self.minsize(580, 640)
+        self.geometry("640x780")
+        self.minsize(580, 720)
         self.resizable(True, True)
 
         self._closing = False
@@ -182,7 +189,61 @@ class BotDashboard(tk.Tk):
             variable=self.dca_var,
             command=self._sync_skill_fields,
         )
-        self.dca_check.grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        self.dca_check.grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 4))
+
+        self.trend_var = tk.BooleanVar(value=self.cfg.trend_filter_enabled)
+        self.trend_check = ttk.Checkbutton(
+            f,
+            text="Bật lọc xu hướng trước DCA (EMA/RSI)",
+            variable=self.trend_var,
+            command=self._sync_skill_fields,
+        )
+        self.trend_check.grid(row=3, column=0, columnspan=3, sticky="w", pady=(0, 6))
+
+        self.vars: dict[str, tk.StringVar] = {}
+        self.entries: dict[str, ttk.Entry] = {}
+
+        # Hàng gọn 1: Khung nến + EMA Nhanh / Chậm
+        ttk.Label(f, text="Khung nến / EMA:").grid(row=4, column=0, sticky="w", pady=3, padx=(0, 8))
+        trend_row1 = ttk.Frame(f)
+        trend_row1.grid(row=4, column=1, columnspan=2, sticky="w", pady=3)
+        initial_tf = (
+            self.cfg.trend_timeframe if self.cfg.trend_timeframe in SUPPORTED_TIMEFRAMES else DEFAULT_TREND_TIMEFRAME
+        )
+        self.vars["TREND_TIMEFRAME"] = tk.StringVar(value=initial_tf)
+        self.trend_tf_combo = ttk.Combobox(
+            trend_row1,
+            textvariable=self.vars["TREND_TIMEFRAME"],
+            values=SUPPORTED_TIMEFRAMES,
+            state="readonly",
+            width=6,
+        )
+        self.trend_tf_combo.pack(side="left", padx=(0, 10))
+        ttk.Label(trend_row1, text="EMA Nhanh:").pack(side="left", padx=(0, 4))
+        self.vars["TREND_EMA_FAST"] = tk.StringVar(value=str(self.cfg.trend_ema_fast))
+        self.entries["TREND_EMA_FAST"] = ttk.Entry(trend_row1, textvariable=self.vars["TREND_EMA_FAST"], width=5)
+        self.entries["TREND_EMA_FAST"].pack(side="left", padx=(0, 10))
+        ttk.Label(trend_row1, text="Chậm:").pack(side="left", padx=(0, 4))
+        self.vars["TREND_EMA_SLOW"] = tk.StringVar(value=str(self.cfg.trend_ema_slow))
+        self.entries["TREND_EMA_SLOW"] = ttk.Entry(trend_row1, textvariable=self.vars["TREND_EMA_SLOW"], width=5)
+        self.entries["TREND_EMA_SLOW"].pack(side="left")
+
+        # Hàng gọn 2: RSI Chu kỳ / Min / Max
+        ttk.Label(f, text="RSI (Chu kỳ / Min / Max):").grid(row=5, column=0, sticky="w", pady=3, padx=(0, 8))
+        trend_row2 = ttk.Frame(f)
+        trend_row2.grid(row=5, column=1, columnspan=2, sticky="w", pady=3)
+        ttk.Label(trend_row2, text="Chu kỳ:").pack(side="left", padx=(0, 4))
+        self.vars["TREND_RSI_PERIOD"] = tk.StringVar(value=str(self.cfg.trend_rsi_period))
+        self.entries["TREND_RSI_PERIOD"] = ttk.Entry(trend_row2, textvariable=self.vars["TREND_RSI_PERIOD"], width=5)
+        self.entries["TREND_RSI_PERIOD"].pack(side="left", padx=(0, 10))
+        ttk.Label(trend_row2, text="Min:").pack(side="left", padx=(0, 4))
+        self.vars["TREND_RSI_MIN"] = tk.StringVar(value=f"{self.cfg.trend_rsi_min:g}")
+        self.entries["TREND_RSI_MIN"] = ttk.Entry(trend_row2, textvariable=self.vars["TREND_RSI_MIN"], width=5)
+        self.entries["TREND_RSI_MIN"].pack(side="left", padx=(0, 10))
+        ttk.Label(trend_row2, text="Max:").pack(side="left", padx=(0, 4))
+        self.vars["TREND_RSI_MAX"] = tk.StringVar(value=f"{self.cfg.trend_rsi_max:g}")
+        self.entries["TREND_RSI_MAX"] = ttk.Entry(trend_row2, textvariable=self.vars["TREND_RSI_MAX"], width=5)
+        self.entries["TREND_RSI_MAX"].pack(side="left")
 
         fields = [
             ("SYMBOL", "Cặp giao dịch", str(self.cfg.symbol)),
@@ -202,9 +263,7 @@ class BotDashboard(tk.Tk):
             ("CALLBACK_PCT", "Độ hồi bán Trailing (%)", str(self.cfg.callback_pct)),
             ("POLL_INTERVAL_SEC", "Chu kỳ kiểm tra giá (giây)", str(self.cfg.poll_interval_sec)),
         ]
-        self.vars: dict[str, tk.StringVar] = {}
-        self.entries: dict[str, ttk.Entry] = {}
-        for i, (key, label, val) in enumerate(fields, start=3):
+        for i, (key, label, val) in enumerate(fields, start=6):
             ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=3, padx=(0, 8))
             var = tk.StringVar(value=val)
             self.vars[key] = var
@@ -214,7 +273,7 @@ class BotDashboard(tk.Tk):
 
         self._sync_skill_fields()
 
-        next_row = len(fields) + 3
+        next_row = len(fields) + 6
         btn_frame = ttk.Frame(f)
         btn_frame.grid(row=next_row, column=0, columnspan=3, sticky="w", pady=10)
         self.btn_start = ttk.Button(btn_frame, text="▶ Chạy Skill", command=self._start_skill)
@@ -236,6 +295,8 @@ class BotDashboard(tk.Tk):
         skill_id = self._selected_skill_id()
         is_partial = skill_id == "partial_tp_trailing"
         dca_on = self.dca_var.get()
+        trend_active = dca_on and self.trend_var.get()
+
         self.entries["PARTIAL_PCT"].configure(state="normal" if is_partial else "disabled")
         self.entries["SL_STEPS"].configure(state="disabled" if is_partial else "normal")
 
@@ -245,6 +306,12 @@ class BotDashboard(tk.Tk):
             self.entries[key].configure(state=dca_state)
         for key in ("ENTRY_PRICE", "SIZE_BASE"):
             self.entries[key].configure(state=manual_state)
+
+        self.trend_check.configure(state="normal" if dca_on else "disabled")
+        self.trend_tf_combo.configure(state="readonly" if trend_active else "disabled")
+        trend_state = "normal" if trend_active else "disabled"
+        for key in ("TREND_EMA_FAST", "TREND_EMA_SLOW", "TREND_RSI_PERIOD", "TREND_RSI_MIN", "TREND_RSI_MAX"):
+            self.entries[key].configure(state=trend_state)
 
     def _build_webhook_tab(self) -> None:
         f = self.tab_webhook
@@ -348,6 +415,28 @@ class BotDashboard(tk.Tk):
                 else (self.vars["DCA_RATIOS"].get().strip() or DEFAULT_DCA_RATIOS)
             )
 
+            trend_on = self.trend_var.get()
+            trend_active = dca_on and trend_on
+            tf_raw = self.vars["TREND_TIMEFRAME"].get().strip()
+            trend_tf = tf_raw if (trend_active or tf_raw) else DEFAULT_TREND_TIMEFRAME
+            ema_fast_raw = self.vars["TREND_EMA_FAST"].get().strip()
+            ema_slow_raw = self.vars["TREND_EMA_SLOW"].get().strip()
+            rsi_period_raw = self.vars["TREND_RSI_PERIOD"].get().strip()
+            rsi_min_raw = self.vars["TREND_RSI_MIN"].get().strip()
+            rsi_max_raw = self.vars["TREND_RSI_MAX"].get().strip()
+            if trend_active:
+                trend_ema_fast = int(ema_fast_raw)
+                trend_ema_slow = int(ema_slow_raw)
+                trend_rsi_period = int(rsi_period_raw)
+                trend_rsi_min = float(rsi_min_raw)
+                trend_rsi_max = float(rsi_max_raw)
+            else:
+                trend_ema_fast = int(ema_fast_raw) if ema_fast_raw else DEFAULT_TREND_EMA_FAST
+                trend_ema_slow = int(ema_slow_raw) if ema_slow_raw else DEFAULT_TREND_EMA_SLOW
+                trend_rsi_period = int(rsi_period_raw) if rsi_period_raw else DEFAULT_TREND_RSI_PERIOD
+                trend_rsi_min = float(rsi_min_raw) if rsi_min_raw else DEFAULT_TREND_RSI_MIN
+                trend_rsi_max = float(rsi_max_raw) if rsi_max_raw else DEFAULT_TREND_RSI_MAX
+
             return Config(
                 api_key=api_key,
                 secret_key=secret_key,
@@ -369,6 +458,13 @@ class BotDashboard(tk.Tk):
                 dca_total_usdt=dca_total_val,
                 dca_ratios=dca_ratios_val,
                 dca_drop_pct=dca_drop_val,
+                trend_filter_enabled=trend_on,
+                trend_timeframe=trend_tf,
+                trend_ema_fast=trend_ema_fast,
+                trend_ema_slow=trend_ema_slow,
+                trend_rsi_period=trend_rsi_period,
+                trend_rsi_min=trend_rsi_min,
+                trend_rsi_max=trend_rsi_max,
             )
         except ValueError:
             messagebox.showerror("Sai định dạng", "Vui lòng chỉ nhập số (dùng dấu chấm '.' cho thập phân).")
@@ -397,9 +493,21 @@ class BotDashboard(tk.Tk):
                 "DCA_TOTAL_USDT": "" if cfg.dca_total_usdt == 0 else str(cfg.dca_total_usdt),
                 "DCA_RATIOS": cfg.dca_ratios,
                 "DCA_DROP_PCT": str(cfg.dca_drop_pct),
+                "TREND_FILTER_ENABLED": "1" if cfg.trend_filter_enabled else "0",
+                "TREND_TIMEFRAME": cfg.trend_timeframe,
+                "TREND_EMA_FAST": str(cfg.trend_ema_fast),
+                "TREND_EMA_SLOW": str(cfg.trend_ema_slow),
+                "TREND_RSI_PERIOD": str(cfg.trend_rsi_period),
+                "TREND_RSI_MIN": f"{cfg.trend_rsi_min:g}",
+                "TREND_RSI_MAX": f"{cfg.trend_rsi_max:g}",
             }
         )
-        logging.info("Đã lưu thông số skill (%s, DCA=%s) vào .env", cfg.active_skill, "BẬT" if cfg.dca_enabled else "TẮT")
+        logging.info(
+            "Đã lưu thông số skill (%s, DCA=%s, Trend=%s) vào .env",
+            cfg.active_skill,
+            "BẬT" if cfg.dca_enabled else "TẮT",
+            "BẬT" if cfg.trend_filter_enabled else "TẮT",
+        )
 
     def _save_webhook(self) -> None:
         save_env_values(
@@ -457,6 +565,10 @@ class BotDashboard(tk.Tk):
         self.btn_stop.configure(state="normal")
         self.skill_combo.configure(state="disabled")
         self.dca_check.configure(state="disabled")
+        self.trend_check.configure(state="disabled")
+        self.trend_tf_combo.configure(state="disabled")
+        for key in ("TREND_EMA_FAST", "TREND_EMA_SLOW", "TREND_RSI_PERIOD", "TREND_RSI_MIN", "TREND_RSI_MAX"):
+            self.entries[key].configure(state="disabled")
         self._worker = threading.Thread(target=self._run_worker, args=(cfg,), daemon=True)
         self._worker.start()
 
@@ -475,6 +587,23 @@ class BotDashboard(tk.Tk):
                 preview_cfg = replace(cfg, entry_price=1.0, size_base=1.0)
                 self._build_skill(client, preview_cfg).validate()
                 dca_skill = DCAEntrySkill(client, cfg)
+                dca_skill.validate()
+                trend_skill: TrendFilterSkill | None = None
+                if cfg.trend_filter_enabled:
+                    trend_skill = TrendFilterSkill(client, cfg)
+                    trend_skill.validate()
+
+                if trend_skill is not None:
+                    trend_res = trend_skill.run(stop_event=self._stop_event)
+                    logging.info(
+                        "Hoàn tất skill [%s] | trạng thái=%s | lượt=%d",
+                        trend_skill.name,
+                        trend_res.status,
+                        trend_res.ticks,
+                    )
+                    if self._stop_event.is_set() or trend_res.status != "passed":
+                        return
+
                 dca_res = dca_skill.run(stop_event=self._stop_event)
                 logging.info(
                     "Hoàn tất skill [%s] | trạng thái=%s | đã mua=%d/%d | giá TB=%s | tổng coin=%s",
@@ -531,6 +660,7 @@ class BotDashboard(tk.Tk):
         self.btn_stop.configure(state="disabled")
         self.skill_combo.configure(state="readonly")
         self.dca_check.configure(state="normal")
+        self._sync_skill_fields()
 
 
 if __name__ == "__main__":

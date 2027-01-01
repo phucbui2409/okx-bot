@@ -14,6 +14,7 @@ from skills.common import fetch_instrument_filters, round_to_step, watch_trailin
 from skills.dca_entry import DCAResult
 from skills.partial_tp_trailing import PartialTPTrailingSkill
 from skills.step_trailing import StepTrailingSkill
+from skills.trend_filter import TrendResult, TrendSnapshot
 
 
 class TestCommonConfigAndGui(unittest.TestCase):
@@ -35,6 +36,13 @@ class TestCommonConfigAndGui(unittest.TestCase):
                 "DCA_DROP_PCT",
                 "TRIGGER_PCT",
                 "CALLBACK_PCT",
+                "TREND_FILTER_ENABLED",
+                "TREND_TIMEFRAME",
+                "TREND_EMA_FAST",
+                "TREND_EMA_SLOW",
+                "TREND_RSI_PERIOD",
+                "TREND_RSI_MIN",
+                "TREND_RSI_MAX",
             )
             saved = {k: os.environ.pop(k, None) for k in keys}
             try:
@@ -46,6 +54,57 @@ class TestCommonConfigAndGui(unittest.TestCase):
                 self.assertEqual(cfg.dca_drop_pct, 0.8)
                 self.assertEqual(cfg.trigger_pct, 4.0)
                 self.assertEqual(cfg.callback_pct, 0.8)
+                self.assertFalse(cfg.trend_filter_enabled)
+                self.assertEqual(cfg.trend_timeframe, "15m")
+                self.assertEqual(cfg.trend_ema_fast, 9)
+                self.assertEqual(cfg.trend_ema_slow, 21)
+                self.assertEqual(cfg.trend_rsi_period, 14)
+                self.assertEqual(cfg.trend_rsi_min, 35.0)
+                self.assertEqual(cfg.trend_rsi_max, 68.0)
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_load_config_reads_trend_filter_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text(
+                "\n".join(
+                    [
+                        "TREND_FILTER_ENABLED=1",
+                        "TREND_TIMEFRAME=1H",
+                        "TREND_EMA_FAST=12",
+                        "TREND_EMA_SLOW=26",
+                        "TREND_RSI_PERIOD=10",
+                        "TREND_RSI_MIN=40",
+                        "TREND_RSI_MAX=65.5",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            keys = (
+                "TREND_FILTER_ENABLED",
+                "TREND_TIMEFRAME",
+                "TREND_EMA_FAST",
+                "TREND_EMA_SLOW",
+                "TREND_RSI_PERIOD",
+                "TREND_RSI_MIN",
+                "TREND_RSI_MAX",
+            )
+            saved = {k: os.environ.pop(k, None) for k in keys}
+            try:
+                cfg = load_config(env_path, override=True)
+                self.assertTrue(cfg.trend_filter_enabled)
+                self.assertEqual(cfg.trend_timeframe, "1H")
+                self.assertEqual(cfg.trend_ema_fast, 12)
+                self.assertEqual(cfg.trend_ema_slow, 26)
+                self.assertEqual(cfg.trend_rsi_period, 10)
+                self.assertEqual(cfg.trend_rsi_min, 40.0)
+                self.assertEqual(cfg.trend_rsi_max, 65.5)
             finally:
                 for k, v in saved.items():
                     if v is None:
@@ -226,6 +285,133 @@ class TestCommonConfigAndGui(unittest.TestCase):
 
         mock_step_cls.return_value.run.assert_not_called()
         mock_client_cls.return_value.close.assert_called_once()
+
+    @patch("gui.notify")
+    @patch("gui.TrendFilterSkill")
+    @patch("gui.DCAEntrySkill")
+    @patch("gui.OKXClient")
+    def test_gui_worker_prevalidates_dca_and_trend_before_running(
+        self,
+        mock_client_cls: MagicMock,
+        mock_dca_cls: MagicMock,
+        mock_trend_cls: MagicMock,
+        mock_notify: MagicMock,
+    ) -> None:
+        fake_dashboard = MagicMock()
+        fake_dashboard._closing = True
+        fake_dashboard._stop_event = threading.Event()
+        fake_dashboard._build_skill = gui.BotDashboard._build_skill.__get__(fake_dashboard, gui.BotDashboard)
+
+        # 1) DCA invalid -> chặn trước khi gọi TrendFilterSkill
+        mock_dca_cls.return_value.validate.side_effect = ValueError("DCA_TOTAL_USDT phải > 0")
+        cfg = self._make_trailing_cfg(
+            entry_price=0.0,
+            size_base=0.0,
+            dca_enabled=True,
+            dca_total_usdt=0.0,
+            trend_filter_enabled=True,
+        )
+        gui.BotDashboard._run_worker(fake_dashboard, cfg)
+        mock_trend_cls.assert_not_called()
+        mock_dca_cls.return_value.run.assert_not_called()
+        self.assertIn("DCA_TOTAL_USDT", mock_notify.call_args.args[1])
+
+        # 2) DCA valid nhưng Trend invalid -> không chạy Trend.run() lẫn DCA.run()
+        mock_notify.reset_mock()
+        mock_dca_cls.reset_mock()
+        mock_dca_cls.return_value.validate.side_effect = None
+        mock_trend_cls.return_value.validate.side_effect = ValueError("TREND_EMA_FAST phải nhỏ hơn TREND_EMA_SLOW")
+        cfg_bad_trend = self._make_trailing_cfg(
+            entry_price=0.0,
+            size_base=0.0,
+            dca_enabled=True,
+            dca_total_usdt=500.0,
+            trend_filter_enabled=True,
+            trend_ema_fast=21,
+            trend_ema_slow=9,
+        )
+        gui.BotDashboard._run_worker(fake_dashboard, cfg_bad_trend)
+        mock_trend_cls.return_value.validate.assert_called_once()
+        mock_trend_cls.return_value.run.assert_not_called()
+        mock_dca_cls.return_value.run.assert_not_called()
+        self.assertIn("TREND_EMA_FAST", mock_notify.call_args.args[1])
+        self.assertEqual(mock_client_cls.return_value.close.call_count, 2)
+
+    @patch("gui.StepTrailingSkill")
+    @patch("gui.TrendFilterSkill")
+    @patch("gui.DCAEntrySkill")
+    @patch("gui.OKXClient")
+    def test_gui_worker_runs_trend_filter_before_dca_and_stops_if_not_passed(
+        self,
+        mock_client_cls: MagicMock,
+        mock_dca_cls: MagicMock,
+        mock_trend_cls: MagicMock,
+        mock_step_cls: MagicMock,
+    ) -> None:
+        fake_dashboard = MagicMock()
+        fake_dashboard._closing = True
+        fake_dashboard._stop_event = threading.Event()
+        fake_dashboard._build_skill = gui.BotDashboard._build_skill.__get__(fake_dashboard, gui.BotDashboard)
+
+        call_order: list[str] = []
+        mock_trend_cls.return_value.name = "trend_filter"
+        mock_trend_cls.return_value.run.side_effect = lambda **_kw: (
+            call_order.append("trend"),
+            TrendResult(
+                status="passed",
+                ticks=1,
+                snapshot=TrendSnapshot(50000.0, 50100.0, 49900.0, 55.0, True, "OK"),
+            ),
+        )[1]
+        mock_dca_cls.return_value.name = "dca_entry"
+        mock_dca_cls.return_value.run.side_effect = lambda **_kw: (
+            call_order.append("dca"),
+            DCAResult(
+                status="completed",
+                filled_orders=2,
+                total_orders=2,
+                total_quote_spent=1000.0,
+                total_base_size=0.02,
+                avg_entry_price=50000.0,
+            ),
+        )[1]
+        mock_step_cls.return_value.name = "step_trailing"
+        mock_step_cls.return_value.run.side_effect = lambda **_kw: (call_order.append("exit"), "sl_filled")[1]
+
+        cfg = self._make_trailing_cfg(
+            entry_price=0.0,
+            size_base=0.0,
+            dca_enabled=True,
+            dca_total_usdt=1000.0,
+            trend_filter_enabled=True,
+        )
+        gui.BotDashboard._run_worker(fake_dashboard, cfg)
+        self.assertEqual(call_order, ["trend", "dca", "exit"])
+
+        # Khi trend bị dừng -> KHÔNG chạy DCA lẫn exit skill
+        mock_dca_cls.return_value.run.reset_mock()
+        mock_step_cls.return_value.run.reset_mock()
+        mock_trend_cls.return_value.run.side_effect = None
+        mock_trend_cls.return_value.run.return_value = TrendResult(status="stopped", ticks=2)
+        gui.BotDashboard._run_worker(fake_dashboard, cfg)
+        mock_dca_cls.return_value.run.assert_not_called()
+        mock_step_cls.return_value.run.assert_not_called()
+
+        # Khi dca_enabled=False dù trend_filter_enabled=True -> bỏ qua cả Trend và DCA, chạy thẳng exit skill
+        mock_trend_cls.reset_mock()
+        mock_dca_cls.reset_mock()
+        mock_step_cls.return_value.run.reset_mock()
+        cfg_no_dca = self._make_trailing_cfg(
+            entry_price=50000.0,
+            size_base=0.02,
+            dca_enabled=False,
+            trend_filter_enabled=True,
+        )
+        gui.BotDashboard._run_worker(fake_dashboard, cfg_no_dca)
+        mock_trend_cls.assert_not_called()
+        mock_dca_cls.assert_not_called()
+        mock_step_cls.return_value.run.assert_called_once()
+        self.assertEqual(mock_client_cls.return_value.close.call_count, 3)
 
     def test_setup_file_logging_creates_logs_dir_and_rotating_handler(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
