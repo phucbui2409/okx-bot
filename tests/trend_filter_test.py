@@ -107,6 +107,7 @@ class TestTrendIndicators(unittest.TestCase):
         self.assertIsInstance(ok_snap, TrendSnapshot)
         self.assertTrue(ok_snap.passed)
         self.assertGreater(ok_snap.ema_fast, ok_snap.ema_slow)
+        self.assertGreater(ok_snap.close, ok_snap.ema_slow)
         self.assertGreaterEqual(ok_snap.rsi, 35.0)
         self.assertLessEqual(ok_snap.rsi, 68.0)
         self.assertEqual(ok_snap.reason, "OK")
@@ -114,7 +115,9 @@ class TestTrendIndicators(unittest.TestCase):
         down_snap = evaluate_trend(_downtrend_closes())
         self.assertFalse(down_snap.passed)
         self.assertLessEqual(down_snap.ema_fast, down_snap.ema_slow)
+        self.assertLessEqual(down_snap.close, down_snap.ema_slow)
         self.assertIn("EMA9 <= EMA21", down_snap.reason)
+        self.assertIn("Close <= EMA21", down_snap.reason)
         self.assertIn("RSI < 35", down_snap.reason)
 
         ob_snap = evaluate_trend(_overbought_closes())
@@ -122,6 +125,16 @@ class TestTrendIndicators(unittest.TestCase):
         self.assertGreater(ob_snap.ema_fast, ob_snap.ema_slow)
         self.assertGreater(ob_snap.rsi, 68.0)
         self.assertIn("RSI > 68", ob_snap.reason)
+
+        # Nến cuối gãy gấp xuống dưới EMA chậm dù EMA nhanh vẫn > EMA chậm và RSI vẫn trong vùng hợp lệ
+        sharp_drop = [100.0 + i * 0.4 for i in range(40)] + [111.2]
+        drop_snap = evaluate_trend(sharp_drop)
+        self.assertFalse(drop_snap.passed)
+        self.assertGreater(drop_snap.ema_fast, drop_snap.ema_slow)
+        self.assertLessEqual(drop_snap.close, drop_snap.ema_slow)
+        self.assertGreaterEqual(drop_snap.rsi, 35.0)
+        self.assertLessEqual(drop_snap.rsi, 68.0)
+        self.assertEqual(drop_snap.reason, "Close <= EMA21")
 
 
 class TestTrendFilterSkill(unittest.TestCase):

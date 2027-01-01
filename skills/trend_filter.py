@@ -107,6 +107,8 @@ def evaluate_trend(
     reasons: list[str] = []
     if ema_fast <= ema_slow:
         reasons.append(f"EMA{ema_fast_period} <= EMA{ema_slow_period}")
+    if close <= ema_slow:
+        reasons.append(f"Close <= EMA{ema_slow_period}")
     if rsi < rsi_min:
         reasons.append(f"RSI < {rsi_min:g}")
     elif rsi > rsi_max:
