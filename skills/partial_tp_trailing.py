@@ -12,9 +12,11 @@ from skills.common import (
     _fmt_num,
     _wait,
     cancel_and_notify_on_stop,
+    extract_algo_id,
     fetch_instrument_filters,
     round_to_step,
     step_decimals,
+    watch_trailing_and_notify,
 )
 
 log = logging.getLogger(__name__)
@@ -210,7 +212,7 @@ class PartialTPTrailingSkill:
                         return "partial_tp_failed"
 
                     try:
-                        self.client.place_trailing_stop(cfg.symbol, sz_remain, callback_ratio)
+                        trailing_resp = self.client.place_trailing_stop(cfg.symbol, sz_remain, callback_ratio)
                     except Exception as exc:
                         self._restore_sl(
                             sz_remain,
@@ -232,7 +234,23 @@ class PartialTPTrailingSkill:
                         callback_ratio,
                     )
                     notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
-                    return "partial_tp_and_trailing"
+
+                    trailing_algo_id = extract_algo_id(trailing_resp)
+                    remaining_ticks = max(0, max_ticks - ticks) if max_ticks is not None else None
+                    watch_status = watch_trailing_and_notify(
+                        self.client,
+                        cfg,
+                        trailing_algo_id,
+                        sz_remain,
+                        cfg.entry_price,
+                        stop_event=stop_event,
+                        max_ticks=remaining_ticks,
+                        notify_fn=notify,
+                        logger=log,
+                    )
+                    if watch_status in ("untracked", "max_ticks_reached"):
+                        return "partial_tp_and_trailing"
+                    return watch_status
 
                 _wait(stop_event, cfg.poll_interval_sec)
         except KeyboardInterrupt:

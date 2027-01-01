@@ -10,8 +10,10 @@ from unittest.mock import MagicMock, patch
 
 from core.config import Config, load_config
 import gui
-from skills.common import fetch_instrument_filters, round_to_step
+from skills.common import fetch_instrument_filters, round_to_step, watch_trailing_and_notify
 from skills.dca_entry import DCAResult
+from skills.partial_tp_trailing import PartialTPTrailingSkill
+from skills.step_trailing import StepTrailingSkill
 
 
 class TestCommonConfigAndGui(unittest.TestCase):
@@ -250,6 +252,161 @@ class TestCommonConfigAndGui(unittest.TestCase):
                 if handler in root_logger.handlers:
                     root_logger.removeHandler(handler)
                 handler.close()
+
+    @staticmethod
+    def _make_trailing_cfg(**overrides) -> Config:
+        base = dict(
+            api_key="k",
+            secret_key="s",
+            passphrase="p",
+            demo=True,
+            symbol="BTC-USDT",
+            entry_price=50000.0,
+            size_base=0.02,
+            sl_pct=1.0,
+            trigger_pct=2.0,
+            callback_pct=0.8,
+            poll_interval_sec=0.0,
+            discord_webhook_url="https://discord.example/hook",
+            bell_enabled=False,
+            sl_steps="1.0:0.25",
+            partial_pct=50.0,
+            active_skill="step_trailing",
+        )
+        base.update(overrides)
+        return Config(**base)
+
+    @patch("skills.common.notify")
+    def test_watch_trailing_and_notify_profit_green_bold_and_vnd(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.get_algo_order_state.side_effect = ["live", "effective"]
+        client.get_last_price.return_value = 51000.0
+
+        cfg = self._make_trailing_cfg()
+        status = watch_trailing_and_notify(
+            client,
+            cfg,
+            trailing_algo_id="tr_profit",
+            sell_size_str="0.02",
+            entry_price=50000.0,
+            usd_vnd=25800.0,
+        )
+
+        self.assertEqual(status, "trailing_filled")
+        self.assertEqual(client.get_algo_order_state.call_count, 2)
+        client.get_last_price.assert_called_once_with("BTC-USDT")
+        mock_notify.assert_called_once()
+        msg = mock_notify.call_args.args[1]
+        self.assertIn("🟢", msg)
+        self.assertNotIn("🔴", msg)
+        self.assertIn("**51,000 USDT**", msg)
+        self.assertIn("**1,020.00 USDT**", msg)
+        self.assertIn("**26,316,000 đ**", msg)
+        self.assertIn("**+$20.00**", msg)
+        self.assertIn("**+516,000 đ**", msg)
+
+    @patch("skills.common.notify")
+    def test_watch_trailing_and_notify_loss_red_bold_and_vnd(self, mock_notify: MagicMock) -> None:
+        client = MagicMock()
+        client.get_algo_order_state.return_value = "effective"
+        client.get_last_price.return_value = 49541.6
+
+        cfg = self._make_trailing_cfg()
+        status = watch_trailing_and_notify(
+            client,
+            cfg,
+            trailing_algo_id="tr_loss",
+            sell_size_str="0.01",
+            entry_price=50000.0,
+            usd_vnd=25800.0,
+        )
+
+        self.assertEqual(status, "trailing_filled")
+        mock_notify.assert_called_once()
+        msg = mock_notify.call_args.args[1]
+        self.assertIn("🔴", msg)
+        self.assertNotIn("🟢", msg)
+        self.assertIn("**49,541.6 USDT**", msg)
+        self.assertIn("**495.42 USDT**", msg)
+        self.assertIn("**12,781,733 đ**", msg)
+        self.assertIn("**-$4.58**", msg)
+        self.assertIn("**-118,267 đ**", msg)
+
+    @patch("skills.common.notify")
+    def test_watch_trailing_and_notify_canceled_failed_and_stop_event(self, mock_notify: MagicMock) -> None:
+        cfg = self._make_trailing_cfg()
+        for state in ("canceled", "order_failed"):
+            with self.subTest(state=state):
+                mock_notify.reset_mock()
+                client = MagicMock()
+                client.get_algo_order_state.return_value = state
+
+                status = watch_trailing_and_notify(client, cfg, "tr1", "0.02", 50000.0)
+
+                self.assertEqual(status, f"trailing_{state}")
+                client.get_last_price.assert_not_called()
+                mock_notify.assert_called_once()
+                self.assertIn(state, mock_notify.call_args.args[1])
+
+        mock_notify.reset_mock()
+        client = MagicMock()
+        ev = threading.Event()
+        ev.set()
+        status = watch_trailing_and_notify(client, cfg, "tr_stop", "0.02", 50000.0, stop_event=ev)
+        self.assertEqual(status, "stopped")
+        client.cancel_algo_order.assert_called_once_with("BTC-USDT", "tr_stop")
+        mock_notify.assert_called_once()
+
+    @patch("skills.common.notify")
+    def test_watch_trailing_and_notify_skips_empty_id_and_unconfigured_mock(self, mock_notify: MagicMock) -> None:
+        cfg = self._make_trailing_cfg()
+        client = MagicMock()
+
+        self.assertEqual(watch_trailing_and_notify(client, cfg, "", "0.02", 50000.0), "untracked")
+        client.get_algo_order_state.assert_not_called()
+
+        self.assertEqual(watch_trailing_and_notify(client, cfg, "tr1", "0.02", 50000.0), "untracked")
+        mock_notify.assert_not_called()
+
+    @patch("skills.partial_tp_trailing.notify")
+    @patch("skills.step_trailing.notify")
+    def test_exit_skills_watch_trailing_until_filled_and_respect_remaining_ticks(
+        self,
+        mock_step_notify: MagicMock,
+        mock_ptp_notify: MagicMock,
+    ) -> None:
+        # 1) StepTrailingSkill: trigger at tick 1 (+2% = 51000), trailing fills on next tick at 51500 -> profit 🟢
+        step_client = MagicMock()
+        step_client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "sl0", "sCode": "0"}]}
+        step_client.get_last_price.side_effect = [51000.0, 51500.0]
+        step_client.cancel_algo_order.return_value = {"code": "0", "data": [{"sCode": "0"}]}
+        step_client.place_trailing_stop.return_value = {"code": "0", "data": [{"algoId": "tr_step", "sCode": "0"}]}
+        step_client.get_algo_order_state.side_effect = ["live", "effective"]
+
+        step_res = StepTrailingSkill(step_client, self._make_trailing_cfg()).run(max_ticks=3)
+        self.assertEqual(step_res, "trailing_filled")
+        self.assertEqual(step_client.get_algo_order_state.call_count, 2)
+        step_final_msg = mock_step_notify.call_args_list[-1].args[1]
+        self.assertIn("🟢", step_final_msg)
+        self.assertIn("**+$30.00**", step_final_msg)
+        self.assertIn("**+774,000 đ**", step_final_msg)
+
+        # 2) PartialTPTrailingSkill: trigger at tick 1, trailing fills at 49800 (dưới entry 50000) -> loss 🔴
+        ptp_client = MagicMock()
+        ptp_client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]}
+        ptp_client.get_last_price.side_effect = [51000.0, 49800.0]
+        ptp_client.cancel_algo_order.return_value = {"code": "0", "data": [{"sCode": "0"}]}
+        ptp_client.place_market_sell.return_value = {"code": "0", "data": [{"ordId": "m1", "sCode": "0"}]}
+        ptp_client.place_trailing_stop.return_value = {"code": "0", "data": [{"algoId": "tr_ptp", "sCode": "0"}]}
+        ptp_client.get_algo_order_state.return_value = "effective"
+
+        ptp_cfg = self._make_trailing_cfg(active_skill="partial_tp_trailing")
+        ptp_res = PartialTPTrailingSkill(ptp_client, ptp_cfg).run(max_ticks=2)
+        self.assertEqual(ptp_res, "trailing_filled")
+        ptp_final_msg = mock_ptp_notify.call_args_list[-1].args[1]
+        self.assertIn("🔴", ptp_final_msg)
+        self.assertIn("**-$2.00**", ptp_final_msg)
+        self.assertIn("**-51,600 đ**", ptp_final_msg)
 
 
 if __name__ == "__main__":

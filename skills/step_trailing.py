@@ -13,9 +13,11 @@ from skills.common import (
     _fmt_num,
     _wait,
     cancel_and_notify_on_stop,
+    extract_algo_id,
     fetch_instrument_filters,
     round_to_step,
     step_decimals,
+    watch_trailing_and_notify,
 )
 
 log = logging.getLogger(__name__)
@@ -232,7 +234,7 @@ class StepTrailingSkill:
                         return "sl_cancel_failed"
 
                     try:
-                        self.client.place_trailing_stop(cfg.symbol, sz, callback_ratio)
+                        trailing_resp = self.client.place_trailing_stop(cfg.symbol, sz, callback_ratio)
                     except Exception as exc:
                         alert = (
                             f"🚨 [{cfg.symbol}] Đặt Trailing Stop LỖI sau khi đã hủy SL: {exc}. "
@@ -254,7 +256,23 @@ class StepTrailingSkill:
                     )
                     log.info("Trailing Stop placed | callbackRatio=%s", callback_ratio)
                     notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
-                    return "switched_to_trailing"
+
+                    trailing_algo_id = extract_algo_id(trailing_resp)
+                    remaining_ticks = max(0, max_ticks - ticks) if max_ticks is not None else None
+                    watch_status = watch_trailing_and_notify(
+                        self.client,
+                        cfg,
+                        trailing_algo_id,
+                        sz,
+                        cfg.entry_price,
+                        stop_event=stop_event,
+                        max_ticks=remaining_ticks,
+                        notify_fn=notify,
+                        logger=log,
+                    )
+                    if watch_status in ("untracked", "max_ticks_reached"):
+                        return "switched_to_trailing"
+                    return watch_status
 
                 target_idx = current_step_idx
                 for idx in range(current_step_idx + 1, len(step_targets)):
