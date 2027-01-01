@@ -15,6 +15,7 @@ from skills.common import (
     cancel_and_notify_on_stop,
     extract_algo_id,
     fetch_instrument_filters,
+    notify_algo_filled,
     round_to_step,
     step_decimals,
     watch_trailing_and_notify,
@@ -209,10 +210,23 @@ class StepTrailingSkill:
                     except Exception as exc:
                         log.warning("Kiểm tra trạng thái SL lỗi tạm thời: %s", exc)
                         state = ""
-                    if state in ("effective", "canceled", "order_failed"):
+                    if state == "effective":
+                        step_info = f" (bậc {current_step_idx + 1})" if current_step_idx >= 0 else ""
+                        notify_algo_filled(
+                            self.client,
+                            cfg,
+                            algo_id,
+                            sz,
+                            cfg.entry_price,
+                            label=f"Stop-Loss{step_info}",
+                            notify_fn=notify,
+                            logger=log,
+                        )
+                        return "sl_filled"
+                    if state in ("canceled", "order_failed"):
                         step_info = f" (bậc {current_step_idx + 1})" if current_step_idx >= 0 else ""
                         msg = (
-                            f"🛑 [{cfg.symbol}] Lệnh SL{step_info} đã kết thúc (trạng thái={state}) "
+                            f"🛑 **[{cfg.symbol}]** Lệnh SL{step_info} đã kết thúc (trạng thái={state}) "
                             f"tại giá ~{_fmt_num(last_price)}! Bot tự dừng."
                         )
                         log.info(msg)
