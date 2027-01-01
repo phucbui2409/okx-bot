@@ -15,6 +15,8 @@ DEFAULT_TREND_EMA_SLOW = 21
 DEFAULT_TREND_RSI_PERIOD = 14
 DEFAULT_TREND_RSI_MIN = 35.0
 DEFAULT_TREND_RSI_MAX = 68.0
+DEFAULT_TREND_HTF_BAR = "1H"
+DEFAULT_TREND_VOL_RATIO = 0.8
 
 
 def _load_dotenv(env_path: Path, override: bool = False) -> None:
@@ -60,6 +62,8 @@ class Config:
     trend_rsi_period: int = DEFAULT_TREND_RSI_PERIOD
     trend_rsi_min: float = DEFAULT_TREND_RSI_MIN
     trend_rsi_max: float = DEFAULT_TREND_RSI_MAX
+    trend_htf_bar: str = DEFAULT_TREND_HTF_BAR
+    trend_vol_ratio: float = DEFAULT_TREND_VOL_RATIO
 
 
 def load_config(env_file: str | Path | None = None, override: bool = False) -> Config:
@@ -95,4 +99,8 @@ def load_config(env_file: str | Path | None = None, override: bool = False) -> C
         ),
         trend_rsi_min=float(os.environ.get("TREND_RSI_MIN", str(DEFAULT_TREND_RSI_MIN)) or str(DEFAULT_TREND_RSI_MIN)),
         trend_rsi_max=float(os.environ.get("TREND_RSI_MAX", str(DEFAULT_TREND_RSI_MAX)) or str(DEFAULT_TREND_RSI_MAX)),
+        trend_htf_bar=os.environ.get("TREND_HTF_BAR", DEFAULT_TREND_HTF_BAR).strip(),
+        trend_vol_ratio=float(
+            os.environ.get("TREND_VOL_RATIO", str(DEFAULT_TREND_VOL_RATIO)) or str(DEFAULT_TREND_VOL_RATIO)
+        ),
     )

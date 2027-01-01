@@ -42,6 +42,8 @@ def _make_cfg(**overrides) -> Config:
         trend_rsi_period=14,
         trend_rsi_min=35.0,
         trend_rsi_max=68.0,
+        trend_htf_bar="",
+        trend_vol_ratio=0.0,
     )
     base.update(overrides)
     return Config(**base)
@@ -155,6 +157,11 @@ class TestTrendFilterSkill(unittest.TestCase):
             {"trend_rsi_min": 50.0, "trend_rsi_max": 50.0},
             {"trend_rsi_min": float("nan")},
             {"trend_rsi_max": float("inf")},
+            {"trend_htf_bar": "2m"},
+            {"trend_vol_ratio": -0.1},
+            {"trend_vol_ratio": float("nan")},
+            {"trend_vol_ratio": float("inf")},
+            {"trend_vol_ratio": True},
             {"poll_interval_sec": -1.0},
         ]
         for bad in bad_cases:
@@ -254,6 +261,146 @@ class TestTrendFilterSkill(unittest.TestCase):
         self.assertEqual(res_max.ticks, 2)
         self.assertIsNotNone(res_max.snapshot)
         self.assertFalse(res_max.snapshot.passed)
+        mock_notify.assert_not_called()
+
+    @patch("skills.trend_filter.notify")
+    def test_htf_confirmation_blocks_bearish_htf_and_passes_bullish_htf(self, mock_notify: MagicMock) -> None:
+        ltf_ok = _uptrend_moderate_rsi_closes()
+        htf_bear = _downtrend_closes()
+        htf_bull = _uptrend_moderate_rsi_closes()
+
+        # 1) close_htf <= ema_slow_htf -> bị chặn dù khung 15m đạt
+        client_block = MagicMock()
+        client_block.get_candles.side_effect = lambda _sym, bar, limit, closed_only: (
+            ltf_ok if bar == "15m" else htf_bear
+        )
+        cfg_htf = _make_cfg(trend_timeframe="15m", trend_htf_bar="1H", trend_vol_ratio=0.0)
+        res_block = TrendFilterSkill(client_block, cfg_htf).run(max_ticks=1)
+
+        self.assertEqual(res_block.status, "max_ticks_reached")
+        self.assertIsNotNone(res_block.snapshot)
+        self.assertFalse(res_block.snapshot.passed)
+        self.assertLessEqual(res_block.snapshot.htf_close, res_block.snapshot.htf_ema_slow)
+        self.assertIn("HTF(1H) Close <= EMA21", res_block.snapshot.reason)
+        mock_notify.assert_not_called()
+
+        # 2) close_htf > ema_slow_htf -> pass
+        client_pass = MagicMock()
+        client_pass.get_candles.side_effect = lambda _sym, bar, limit, closed_only: (
+            ltf_ok if bar == "15m" else htf_bull
+        )
+        res_pass = TrendFilterSkill(client_pass, cfg_htf).run(max_ticks=1)
+
+        self.assertEqual(res_pass.status, "passed")
+        self.assertIsNotNone(res_pass.snapshot)
+        self.assertTrue(res_pass.snapshot.passed)
+        self.assertGreater(res_pass.snapshot.htf_close, res_pass.snapshot.htf_ema_slow)
+        mock_notify.assert_called_once()
+        self.assertIn("HTF(1H): **OK**", mock_notify.call_args.args[1])
+
+        # 3) trend_htf_bar == trend_timeframe -> không gọi thêm khung lớn
+        mock_notify.reset_mock()
+        client_same = MagicMock()
+        client_same.get_candles.return_value = ltf_ok
+        cfg_same = _make_cfg(trend_timeframe="1H", trend_htf_bar="1H", trend_vol_ratio=0.0)
+        res_same = TrendFilterSkill(client_same, cfg_same).run(max_ticks=1)
+        self.assertEqual(res_same.status, "passed")
+        client_same.get_candles.assert_called_once_with("BTC-USDT", bar="1H", limit=100, closed_only=True)
+
+    @patch("skills.trend_filter.notify")
+    def test_volume_filter_blocks_low_volume_passes_sufficient_and_falls_back_on_legacy_client(
+        self, mock_notify: MagicMock
+    ) -> None:
+        closes = _uptrend_moderate_rsi_closes()
+        base_ts = 1_700_000_000_000
+
+        def _with_vol(last_vol: float) -> list[tuple[int, float, float]]:
+            vols = [100.0] * (len(closes) - 1) + [last_vol]
+            return [(base_ts + i * 900_000, c, v) for i, (c, v) in enumerate(zip(closes, vols))]
+
+        cfg_vol = _make_cfg(trend_htf_bar="", trend_vol_ratio=0.8)
+
+        # 1) last_vol < 0.8 * avg_vol -> bị chặn
+        client_low = MagicMock()
+        client_low.get_candles_with_volume.return_value = _with_vol(70.0)
+        res_low = TrendFilterSkill(client_low, cfg_vol).run(max_ticks=1)
+
+        self.assertEqual(res_low.status, "max_ticks_reached")
+        self.assertIsNotNone(res_low.snapshot)
+        self.assertFalse(res_low.snapshot.passed)
+        self.assertAlmostEqual(res_low.snapshot.vol_ratio, 0.70, places=6)
+        self.assertIn("Vol 0.70x < 0.8x", res_low.snapshot.reason)
+        client_low.get_candles.assert_not_called()
+        mock_notify.assert_not_called()
+
+        # 2) last_vol == 0.8 * avg_vol -> pass
+        client_eq = MagicMock()
+        client_eq.get_candles_with_volume.return_value = _with_vol(80.0)
+        res_eq = TrendFilterSkill(client_eq, cfg_vol).run(max_ticks=1)
+
+        self.assertEqual(res_eq.status, "passed")
+        self.assertIsNotNone(res_eq.snapshot)
+        self.assertTrue(res_eq.snapshot.passed)
+        self.assertAlmostEqual(res_eq.snapshot.vol_ratio, 0.80, places=6)
+        mock_notify.assert_called_once()
+        self.assertIn("Vol: **0.80x**", mock_notify.call_args.args[1])
+
+        # 3) trend_vol_ratio == 0 -> tắt lọc volume, vol thấp vẫn pass
+        mock_notify.reset_mock()
+        res_off = TrendFilterSkill(client_low, _make_cfg(trend_htf_bar="", trend_vol_ratio=0.0)).run(max_ticks=1)
+        self.assertEqual(res_off.status, "passed")
+
+        # 4) Fallback client chỉ có get_candles() (không có get_candles_with_volume) -> vẫn hoạt động bình thường
+        class _LegacyClient:
+            def get_candles(self, inst_id: str, bar: str = "15m", limit: int = 100, closed_only: bool = True):
+                return list(closes)
+
+        mock_notify.reset_mock()
+        res_legacy = TrendFilterSkill(_LegacyClient(), cfg_vol).run(max_ticks=1)
+        self.assertEqual(res_legacy.status, "passed")
+        self.assertIsNone(res_legacy.snapshot.vol_ratio)
+        mock_notify.assert_called_once()
+
+    @patch("skills.trend_filter.notify")
+    def test_suppresses_duplicate_wait_logs_for_same_candle_and_reason(self, mock_notify: MagicMock) -> None:
+        down = _downtrend_closes()
+        overbought = _overbought_closes()
+        ts1 = 1_700_000_000_000
+        ts2 = ts1 + 900_000
+
+        def _pack(series: list[float], last_ts: int) -> list[tuple[int, float, float]]:
+            n = len(series)
+            return [(last_ts - (n - 1 - i) * 900_000, c, 100.0) for i, c in enumerate(series)]
+
+        candle_a = _pack(down, ts1)
+        candle_b_new_ts = _pack(down, ts2)
+        candle_c_new_reason = _pack(overbought, ts2)
+
+        client = MagicMock()
+        # Tick 1..3: cùng (ts1, downtrend) -> chỉ log 1 lần
+        # Tick 4..5: đổi sang ts2 (vẫn downtrend) -> log thêm 1 lần
+        # Tick 6..7: cùng ts2 nhưng đổi sang overbought (reason đổi) -> log thêm 1 lần
+        client.get_candles_with_volume.side_effect = [
+            candle_a,
+            candle_a,
+            candle_a,
+            candle_b_new_ts,
+            candle_b_new_ts,
+            candle_c_new_reason,
+            candle_c_new_reason,
+        ]
+
+        cfg = _make_cfg(trend_htf_bar="", trend_vol_ratio=0.8)
+        with self.assertLogs("skills.trend_filter", level="INFO") as cm:
+            res = TrendFilterSkill(client, cfg).run(max_ticks=7)
+
+        self.assertEqual(res.status, "max_ticks_reached")
+        self.assertEqual(res.ticks, 7)
+        wait_logs = [line for line in cm.output if "Chờ tín hiệu" in line]
+        self.assertEqual(len(wait_logs), 3)
+        self.assertIn("(lượt 1)", wait_logs[0])
+        self.assertIn("(lượt 4)", wait_logs[1])
+        self.assertIn("(lượt 6)", wait_logs[2])
         mock_notify.assert_not_called()
 
 

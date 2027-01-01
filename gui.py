@@ -483,6 +483,8 @@ class BotDashboard(tk.Tk):
                 trend_rsi_period=trend_rsi_period,
                 trend_rsi_min=trend_rsi_min,
                 trend_rsi_max=trend_rsi_max,
+                trend_htf_bar=fresh.trend_htf_bar,
+                trend_vol_ratio=fresh.trend_vol_ratio,
             )
         except ValueError:
             messagebox.showerror("Sai định dạng", "Vui lòng chỉ nhập số (dùng dấu chấm '.' cho thập phân).")

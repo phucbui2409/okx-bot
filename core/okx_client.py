@@ -125,13 +125,7 @@ class OKXClient:
         data = self._handle_response(resp, "get_last_price")
         return float(data["data"][0]["last"])
 
-    def get_candles(
-        self,
-        inst_id: str,
-        bar: str = "15m",
-        limit: int = 100,
-        closed_only: bool = True,
-    ) -> list[float]:
+    def _fetch_candles_raw(self, inst_id: str, bar: str, limit: int, action: str) -> list[Any]:
         if limit <= 0:
             raise ValueError("limit phải > 0")
         path = f"/api/v5/market/candles?instId={inst_id}&bar={bar}&limit={limit}"
@@ -141,9 +135,43 @@ class OKXClient:
         except self._TRANSIENT_PRICE_ERRORS:
             self.reset_client()
             resp = self._client.get(path, headers=headers)
-        data = self._handle_response(resp, "get_candles")
+        data = self._handle_response(resp, action)
+        return data["data"]
+
+    def get_candles_with_volume(
+        self,
+        inst_id: str,
+        bar: str = "15m",
+        limit: int = 100,
+        closed_only: bool = True,
+    ) -> list[tuple[int, float, float]]:
+        rows = self._fetch_candles_raw(inst_id, bar, limit, "get_candles_with_volume")
+        by_ts: dict[int, tuple[float, float]] = {}
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) < 6:
+                continue
+            if closed_only and len(row) > 8 and str(row[8]) == "0":
+                continue
+            ts = int(row[0])
+            close = float(row[4])
+            vol = float(row[5])
+            if not math.isfinite(close) or close <= 0:
+                continue
+            if not math.isfinite(vol) or vol < 0:
+                continue
+            by_ts[ts] = (close, vol)
+        return [(ts, by_ts[ts][0], by_ts[ts][1]) for ts in sorted(by_ts)]
+
+    def get_candles(
+        self,
+        inst_id: str,
+        bar: str = "15m",
+        limit: int = 100,
+        closed_only: bool = True,
+    ) -> list[float]:
+        rows = self._fetch_candles_raw(inst_id, bar, limit, "get_candles")
         by_ts: dict[int, float] = {}
-        for row in data["data"]:
+        for row in rows:
             if not isinstance(row, (list, tuple)) or len(row) < 5:
                 continue
             if closed_only and len(row) > 8 and str(row[8]) == "0":

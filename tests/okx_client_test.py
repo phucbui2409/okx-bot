@@ -335,6 +335,37 @@ class TestOKXClient(unittest.TestCase):
         finally:
             client.close()
 
+    def test_get_candles_with_volume_filters_unconfirmed_and_sorts_old_to_new(self) -> None:
+        client = OKXClient("k", "secret", "p", demo=True)
+        try:
+            rows = [
+                ["3000", "102", "104", "101", "103.5", "55.5", "10", "1000", "0"],  # nến đang chạy
+                ["2000", "101", "103", "100", "102.0", "20.25", "10", "1000", "1"],
+                ["1000", "100", "102", "99", "101.25", "12.5", "10", "1000", "1"],
+            ]
+
+            def fake_get(path: str, headers: dict[str, str]) -> httpx.Response:
+                req = httpx.Request("GET", f"https://www.okx.com{path}", headers=headers)
+                return httpx.Response(200, request=req, json={"code": "0", "data": rows})
+
+            mock_get = MagicMock(side_effect=fake_get)
+            client._client.get = mock_get
+
+            closed = client.get_candles_with_volume("BTC-USDT", bar="15m", limit=50, closed_only=True)
+            self.assertEqual(closed, [(1000, 101.25, 12.5), (2000, 102.0, 20.25)])
+            mock_get.assert_called_with(
+                "/api/v5/market/candles?instId=BTC-USDT&bar=15m&limit=50",
+                headers={"x-simulated-trading": "1"},
+            )
+
+            all_candles = client.get_candles_with_volume("BTC-USDT", bar="15m", limit=50, closed_only=False)
+            self.assertEqual(all_candles, [(1000, 101.25, 12.5), (2000, 102.0, 20.25), (3000, 103.5, 55.5)])
+
+            with self.assertRaises(ValueError):
+                client.get_candles_with_volume("BTC-USDT", limit=0)
+        finally:
+            client.close()
+
     def test_get_candles_resets_client_and_retries_once_on_transient_error(self) -> None:
         client = OKXClient("k", "secret", "p", demo=False)
         try:

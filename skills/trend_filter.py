@@ -21,6 +21,7 @@ log = logging.getLogger(__name__)
 SUPPORTED_TIMEFRAMES: tuple[str, ...] = ("5m", "15m", "30m", "1H", "4H")
 MIN_TREND_POLL_SEC = 15.0
 MAX_CANDLE_LIMIT = 300
+VOL_AVG_WINDOW = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +32,9 @@ class TrendSnapshot:
     rsi: float
     passed: bool
     reason: str
+    htf_close: float | None = None
+    htf_ema_slow: float | None = None
+    vol_ratio: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,8 +101,14 @@ def evaluate_trend(
     rsi_period: int = DEFAULT_TREND_RSI_PERIOD,
     rsi_min: float = DEFAULT_TREND_RSI_MIN,
     rsi_max: float = DEFAULT_TREND_RSI_MAX,
+    *,
+    htf_closes: Sequence[float] | None = None,
+    htf_bar: str = "",
+    volumes: Sequence[float] | None = None,
+    vol_ratio_min: float = 0.0,
+    vol_window: int = VOL_AVG_WINDOW,
 ) -> TrendSnapshot:
-    """Evaluate EMA trend alignment and RSI band on closed candles (oldest -> newest)."""
+    """Evaluate EMA trend alignment, RSI band, optional HTF confirmation and volume filter."""
     ema_fast = calc_ema(closes, ema_fast_period)
     ema_slow = calc_ema(closes, ema_slow_period)
     rsi = calc_rsi(closes, rsi_period)
@@ -114,6 +124,27 @@ def evaluate_trend(
     elif rsi > rsi_max:
         reasons.append(f"RSI > {rsi_max:g}")
 
+    htf_close: float | None = None
+    htf_ema_slow: float | None = None
+    if htf_closes is not None:
+        htf_ema_slow = calc_ema(htf_closes, ema_slow_period)
+        htf_close = float(htf_closes[-1])
+        if htf_close <= htf_ema_slow:
+            htf_label = f"HTF({htf_bar})" if htf_bar else "HTF"
+            reasons.append(f"{htf_label} Close <= EMA{ema_slow_period}")
+
+    vol_ratio: float | None = None
+    if vol_ratio_min > 0 and volumes is not None and len(volumes) > 0:
+        last_vol = float(volumes[-1])
+        prev_vols = volumes[-vol_window - 1 : -1] if len(volumes) > 1 else volumes
+        avg_vol = math.fsum(prev_vols) / len(prev_vols)
+        if avg_vol > 0:
+            vol_ratio = last_vol / avg_vol
+            if last_vol < vol_ratio_min * avg_vol:
+                reasons.append(f"Vol {vol_ratio:.2f}x < {vol_ratio_min:g}x")
+        elif last_vol == 0:
+            vol_ratio = 0.0
+
     passed = len(reasons) == 0
     reason = "OK" if passed else "; ".join(reasons)
     return TrendSnapshot(
@@ -123,6 +154,9 @@ def evaluate_trend(
         rsi=rsi,
         passed=passed,
         reason=reason,
+        htf_close=htf_close,
+        htf_ema_slow=htf_ema_slow,
+        vol_ratio=vol_ratio,
     )
 
 
@@ -141,9 +175,11 @@ class TrendFilterSkill:
 
     def validate(self) -> None:
         cfg = self.cfg
+        allowed = ", ".join(SUPPORTED_TIMEFRAMES)
         if cfg.trend_timeframe not in SUPPORTED_TIMEFRAMES:
-            allowed = ", ".join(SUPPORTED_TIMEFRAMES)
             raise ValueError(f"TREND_TIMEFRAME không hợp lệ: '{cfg.trend_timeframe}' (chọn: {allowed})")
+        if cfg.trend_htf_bar and cfg.trend_htf_bar not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(f"TREND_HTF_BAR không hợp lệ: '{cfg.trend_htf_bar}' (chọn: {allowed} hoặc để trống)")
         for field_name, val in (
             ("TREND_EMA_FAST", cfg.trend_ema_fast),
             ("TREND_EMA_SLOW", cfg.trend_ema_slow),
@@ -158,11 +194,15 @@ class TrendFilterSkill:
         if max(cfg.trend_ema_slow, cfg.trend_rsi_period + 1) >= MAX_CANDLE_LIMIT:
             raise ValueError(f"Chu kỳ EMA/RSI phải nhỏ hơn {MAX_CANDLE_LIMIT}")
 
-        numeric_fields = (cfg.trend_rsi_min, cfg.trend_rsi_max, cfg.poll_interval_sec)
+        if isinstance(cfg.trend_vol_ratio, bool):
+            raise ValueError("TREND_VOL_RATIO phải là số >= 0")
+        numeric_fields = (cfg.trend_rsi_min, cfg.trend_rsi_max, cfg.trend_vol_ratio, cfg.poll_interval_sec)
         if not all(math.isfinite(v) for v in numeric_fields):
             raise ValueError("Các tham số số lọc xu hướng phải là giá trị hữu hạn hợp lệ")
         if not (0.0 <= cfg.trend_rsi_min < cfg.trend_rsi_max <= 100.0):
             raise ValueError("TREND_RSI_MIN / TREND_RSI_MAX phải thỏa 0 <= Min < Max <= 100")
+        if cfg.trend_vol_ratio < 0:
+            raise ValueError("TREND_VOL_RATIO phải >= 0")
         if cfg.poll_interval_sec < 0:
             raise ValueError("POLL_INTERVAL_SEC phải >= 0")
 
@@ -175,6 +215,32 @@ class TrendFilterSkill:
         if self.cfg.poll_interval_sec == 0:
             return 0.0
         return max(self.cfg.poll_interval_sec, MIN_TREND_POLL_SEC)
+
+    def _fetch_candles(self, bar: str, limit: int) -> tuple[list[float], list[float] | None, int | None]:
+        """Fetch closed candles with volume/timestamp when supported, else fall back to get_candles()."""
+        fetch_vol = getattr(self.client, "get_candles_with_volume", None)
+        if callable(fetch_vol):
+            raw = fetch_vol(self.cfg.symbol, bar=bar, limit=limit, closed_only=True)
+            if isinstance(raw, (list, tuple)):
+                if not raw:
+                    return [], [], None
+                if isinstance(raw[0], (list, tuple)) and len(raw[0]) >= 3:
+                    ts_list = [int(item[0]) for item in raw]
+                    closes = [float(item[1]) for item in raw]
+                    vols = [float(item[2]) for item in raw]
+                    return closes, vols, ts_list[-1]
+        closes = self.client.get_candles(self.cfg.symbol, bar=bar, limit=limit, closed_only=True)
+        return [float(c) for c in closes], None, None
+
+    def _fetch_htf_closes(self, bar: str, limit: int) -> list[float]:
+        """Fetch closed candle closes for higher timeframe confirmation."""
+        fetch_closes = getattr(self.client, "get_candles", None)
+        if callable(fetch_closes):
+            raw = fetch_closes(self.cfg.symbol, bar=bar, limit=limit, closed_only=True)
+            if isinstance(raw, (list, tuple)):
+                return [float(c) for c in raw]
+        closes, _, _ = self._fetch_candles(bar, limit)
+        return closes
 
     def _finish_stopped(self, ticks: int, last_snapshot: TrendSnapshot | None) -> TrendResult:
         cfg = self.cfg
@@ -193,22 +259,26 @@ class TrendFilterSkill:
         candle_limit = self._candle_limit()
         min_candles = max(cfg.trend_ema_slow, cfg.trend_rsi_period + 1)
         poll_sec = self._poll_sleep_sec()
+        htf_enabled = bool(cfg.trend_htf_bar and cfg.trend_htf_bar != cfg.trend_timeframe)
 
         log.info(
-            "Start %s | %s bar=%s EMA(%d/%d) RSI(%d: %g..%g) poll=%ss",
+            "Start %s | %s bar=%s HTF=%s EMA(%d/%d) RSI(%d: %g..%g) Vol=%s poll=%ss",
             self.name,
             cfg.symbol,
             cfg.trend_timeframe,
+            cfg.trend_htf_bar if htf_enabled else "OFF",
             cfg.trend_ema_fast,
             cfg.trend_ema_slow,
             cfg.trend_rsi_period,
             cfg.trend_rsi_min,
             cfg.trend_rsi_max,
+            f">={cfg.trend_vol_ratio:g}x" if cfg.trend_vol_ratio > 0 else "OFF",
             poll_sec,
         )
 
         ticks = 0
         last_snapshot: TrendSnapshot | None = None
+        last_wait_log_key: tuple[int, str] | None = None
         try:
             while max_ticks is None or ticks < max_ticks:
                 if stop_event and stop_event.is_set():
@@ -216,12 +286,7 @@ class TrendFilterSkill:
 
                 ticks += 1
                 try:
-                    closes = self.client.get_candles(
-                        cfg.symbol,
-                        bar=cfg.trend_timeframe,
-                        limit=candle_limit,
-                        closed_only=True,
-                    )
+                    closes, volumes, last_ts = self._fetch_candles(cfg.trend_timeframe, candle_limit)
                 except Exception as exc:
                     log.warning("Lấy nến lọc xu hướng lỗi tạm thời (sẽ thử lại): %s", exc)
                     if poll_sec > 0 and (max_ticks is None or ticks < max_ticks):
@@ -240,6 +305,28 @@ class TrendFilterSkill:
                         _wait(stop_event, poll_sec)
                     continue
 
+                htf_closes: list[float] | None = None
+                if htf_enabled:
+                    try:
+                        htf_closes = self._fetch_htf_closes(cfg.trend_htf_bar, candle_limit)
+                    except Exception as exc:
+                        log.warning("Lấy nến khung lớn %s lỗi tạm thời (sẽ thử lại): %s", cfg.trend_htf_bar, exc)
+                        if poll_sec > 0 and (max_ticks is None or ticks < max_ticks):
+                            _wait(stop_event, poll_sec)
+                        continue
+
+                    if len(htf_closes) < cfg.trend_ema_slow:
+                        log.warning(
+                            "Chưa đủ nến đóng cho khung lớn %s %s (%d/%d), sẽ thử lại",
+                            cfg.symbol,
+                            cfg.trend_htf_bar,
+                            len(htf_closes),
+                            cfg.trend_ema_slow,
+                        )
+                        if poll_sec > 0 and (max_ticks is None or ticks < max_ticks):
+                            _wait(stop_event, poll_sec)
+                        continue
+
                 snap = evaluate_trend(
                     closes,
                     ema_fast_period=cfg.trend_ema_fast,
@@ -247,19 +334,28 @@ class TrendFilterSkill:
                     rsi_period=cfg.trend_rsi_period,
                     rsi_min=cfg.trend_rsi_min,
                     rsi_max=cfg.trend_rsi_max,
+                    htf_closes=htf_closes,
+                    htf_bar=cfg.trend_htf_bar if htf_enabled else "",
+                    volumes=volumes,
+                    vol_ratio_min=cfg.trend_vol_ratio,
                 )
                 last_snapshot = snap
 
                 if snap.passed:
+                    extra_msg = ""
+                    if snap.htf_close is not None and snap.htf_ema_slow is not None:
+                        extra_msg += f" | HTF({cfg.trend_htf_bar}): **OK**"
+                    if snap.vol_ratio is not None:
+                        extra_msg += f" | Vol: **{snap.vol_ratio:.2f}x**"
                     msg = (
                         f"✅ **[{cfg.symbol}]** 🟢 Đạt tín hiệu lọc xu hướng (**{cfg.trend_timeframe}**)! Bắt đầu DCA!\n"
                         f"Giá đóng: **{_fmt_indicator(snap.close)}** | "
                         f"EMA{cfg.trend_ema_fast}: **{_fmt_indicator(snap.ema_fast)}** > "
                         f"EMA{cfg.trend_ema_slow}: **{_fmt_indicator(snap.ema_slow)}** | "
-                        f"RSI{cfg.trend_rsi_period}: **{snap.rsi:.1f}**"
+                        f"RSI{cfg.trend_rsi_period}: **{snap.rsi:.1f}**{extra_msg}"
                     )
                     log.info(
-                        "Trend passed | %s %s close=%s EMA%d=%s EMA%d=%s RSI%d=%.1f",
+                        "Trend passed | %s %s close=%s EMA%d=%s EMA%d=%s RSI%d=%.1f%s",
                         cfg.symbol,
                         cfg.trend_timeframe,
                         _fmt_indicator(snap.close),
@@ -269,24 +365,38 @@ class TrendFilterSkill:
                         _fmt_indicator(snap.ema_slow),
                         cfg.trend_rsi_period,
                         snap.rsi,
+                        f" Vol={snap.vol_ratio:.2f}x" if snap.vol_ratio is not None else "",
                     )
                     notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
                     return TrendResult(status="passed", ticks=ticks, snapshot=snap)
 
-                log.info(
-                    "Chờ tín hiệu [%s %s] (lượt %d) | close=%s | EMA%d=%s EMA%d=%s | RSI%d=%.1f | %s",
-                    cfg.symbol,
-                    cfg.trend_timeframe,
-                    ticks,
-                    _fmt_indicator(snap.close),
-                    cfg.trend_ema_fast,
-                    _fmt_indicator(snap.ema_fast),
-                    cfg.trend_ema_slow,
-                    _fmt_indicator(snap.ema_slow),
-                    cfg.trend_rsi_period,
-                    snap.rsi,
-                    snap.reason,
-                )
+                wait_key = (last_ts, snap.reason) if last_ts is not None else None
+                if wait_key is None or wait_key != last_wait_log_key:
+                    last_wait_log_key = wait_key
+                    extra_parts: list[str] = []
+                    if snap.htf_close is not None and snap.htf_ema_slow is not None:
+                        extra_parts.append(
+                            f"HTF({cfg.trend_htf_bar})={_fmt_indicator(snap.htf_close)}/"
+                            f"EMA{cfg.trend_ema_slow}={_fmt_indicator(snap.htf_ema_slow)}"
+                        )
+                    if snap.vol_ratio is not None:
+                        extra_parts.append(f"Vol={snap.vol_ratio:.2f}x")
+                    extra_str = (" | " + " | ".join(extra_parts)) if extra_parts else ""
+                    log.info(
+                        "Chờ tín hiệu [%s %s] (lượt %d) | close=%s | EMA%d=%s EMA%d=%s | RSI%d=%.1f%s | %s",
+                        cfg.symbol,
+                        cfg.trend_timeframe,
+                        ticks,
+                        _fmt_indicator(snap.close),
+                        cfg.trend_ema_fast,
+                        _fmt_indicator(snap.ema_fast),
+                        cfg.trend_ema_slow,
+                        _fmt_indicator(snap.ema_slow),
+                        cfg.trend_rsi_period,
+                        snap.rsi,
+                        extra_str,
+                        snap.reason,
+                    )
                 if poll_sec > 0 and (max_ticks is None or ticks < max_ticks):
                     _wait(stop_event, poll_sec)
         except KeyboardInterrupt:

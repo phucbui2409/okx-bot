@@ -61,6 +61,8 @@ class TestCommonConfigAndGui(unittest.TestCase):
                 "TREND_RSI_PERIOD",
                 "TREND_RSI_MIN",
                 "TREND_RSI_MAX",
+                "TREND_HTF_BAR",
+                "TREND_VOL_RATIO",
             )
             saved = {k: os.environ.pop(k, None) for k in keys}
             try:
@@ -79,6 +81,8 @@ class TestCommonConfigAndGui(unittest.TestCase):
                 self.assertEqual(cfg.trend_rsi_period, 14)
                 self.assertEqual(cfg.trend_rsi_min, 35.0)
                 self.assertEqual(cfg.trend_rsi_max, 68.0)
+                self.assertEqual(cfg.trend_htf_bar, "1H")
+                self.assertEqual(cfg.trend_vol_ratio, 0.8)
             finally:
                 for k, v in saved.items():
                     if v is None:
@@ -99,6 +103,8 @@ class TestCommonConfigAndGui(unittest.TestCase):
                         "TREND_RSI_PERIOD=10",
                         "TREND_RSI_MIN=40",
                         "TREND_RSI_MAX=65.5",
+                        "TREND_HTF_BAR=4H",
+                        "TREND_VOL_RATIO=1.2",
                     ]
                 )
                 + "\n",
@@ -112,6 +118,8 @@ class TestCommonConfigAndGui(unittest.TestCase):
                 "TREND_RSI_PERIOD",
                 "TREND_RSI_MIN",
                 "TREND_RSI_MAX",
+                "TREND_HTF_BAR",
+                "TREND_VOL_RATIO",
             )
             saved = {k: os.environ.pop(k, None) for k in keys}
             try:
@@ -123,6 +131,14 @@ class TestCommonConfigAndGui(unittest.TestCase):
                 self.assertEqual(cfg.trend_rsi_period, 10)
                 self.assertEqual(cfg.trend_rsi_min, 40.0)
                 self.assertEqual(cfg.trend_rsi_max, 65.5)
+                self.assertEqual(cfg.trend_htf_bar, "4H")
+                self.assertEqual(cfg.trend_vol_ratio, 1.2)
+
+                # Để trống TREND_HTF_BAR và đặt TREND_VOL_RATIO=0 để tắt
+                env_path.write_text("TREND_HTF_BAR=\nTREND_VOL_RATIO=0\n", encoding="utf-8")
+                cfg_off = load_config(env_path, override=True)
+                self.assertEqual(cfg_off.trend_htf_bar, "")
+                self.assertEqual(cfg_off.trend_vol_ratio, 0.0)
             finally:
                 for k, v in saved.items():
                     if v is None:
