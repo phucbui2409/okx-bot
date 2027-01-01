@@ -27,6 +27,18 @@ def _make_cfg(**overrides) -> Config:
 
 
 class TestPartialTPTrailingSkill(unittest.TestCase):
+    def setUp(self) -> None:
+        self._mock_io: dict[str, MagicMock] = {}
+        for target in (
+            "skills.partial_tp_trailing.save_state",
+            "skills.partial_tp_trailing.clear_state",
+            "skills.partial_tp_trailing.record_trade",
+            "skills.common.record_trade",
+        ):
+            patcher = patch(target)
+            self._mock_io[target] = patcher.start()
+            self.addCleanup(patcher.stop)
+
     @patch("skills.partial_tp_trailing.notify")
     def test_partial_tp_and_trailing_when_trigger_hit(self, mock_notify: MagicMock) -> None:
         client = MagicMock()
@@ -43,6 +55,51 @@ class TestPartialTPTrailingSkill(unittest.TestCase):
         client.cancel_algo_order.assert_called_once_with("BTC-USDT", "sl1")
         client.place_market_sell.assert_called_once_with("BTC-USDT", "0.01")
         client.place_trailing_stop.assert_called_once_with("BTC-USDT", "0.01", "0.015")
+        self.assertEqual(mock_notify.call_count, 2)
+        self._mock_io["skills.partial_tp_trailing.record_trade"].assert_called_once()
+        entry = self._mock_io["skills.partial_tp_trailing.record_trade"].call_args.args[0]
+        self.assertEqual(entry["symbol"], "BTC-USDT")
+        self.assertEqual(entry["skill"], "partial_tp_trailing")
+        self.assertEqual(entry["algo_id"], "m1")
+        self.assertAlmostEqual(entry["sell_price"], 50500.0, places=4)
+        self.assertAlmostEqual(entry["size"], 0.01, places=6)
+        self.assertTrue(entry["demo"])
+        # cost=500, gross=505, buy_fee=0.5, sell_fee=0.505 -> pnl = 5 - 1.005 = 3.995
+        self.assertAlmostEqual(entry["pnl_usd"], 3.995, places=4)
+
+    @patch("skills.partial_tp_trailing.notify")
+    def test_partial_tp_records_actual_fill_from_get_order_even_if_trailing_fails(
+        self, mock_notify: MagicMock
+    ) -> None:
+        client = MagicMock()
+        client.place_stop_loss.side_effect = [
+            {"code": "0", "data": [{"algoId": "sl1", "sCode": "0"}]},
+            {"code": "0", "data": [{"algoId": "sl_remain", "sCode": "0"}]},
+        ]
+        client.get_last_price.return_value = 51000.0
+        client.cancel_algo_order.return_value = {"code": "0", "data": [{"sCode": "0"}]}
+        client.place_market_sell.return_value = {"code": "0", "data": [{"ordId": "m_live_1", "sCode": "0"}]}
+        client.get_order.return_value = {
+            "ordId": "m_live_1",
+            "avgPx": "51200",
+            "accFillSz": "0.01",
+            "fee": "-0.40",
+            "feeCcy": "USDT",
+        }
+        client.place_trailing_stop.side_effect = RuntimeError("trailing rejected")
+
+        cfg = _make_cfg(demo=False, dca_enabled=True)
+        result = PartialTPTrailingSkill(client, cfg).run()
+
+        self.assertEqual(result, "trailing_failed")
+        mock_record = self._mock_io["skills.partial_tp_trailing.record_trade"]
+        mock_record.assert_called_once()
+        entry = mock_record.call_args.args[0]
+        self.assertFalse(entry["demo"])
+        self.assertEqual(entry["algo_id"], "m_live_1")
+        self.assertAlmostEqual(entry["sell_price"], 51200.0, places=4)
+        # dca_enabled=True -> buy_fee=0, sell_fee=0.40 -> pnl = (512 - 500) - 0.40 = 11.60
+        self.assertAlmostEqual(entry["pnl_usd"], 11.60, places=4)
         self.assertEqual(mock_notify.call_count, 2)
 
     @patch("skills.partial_tp_trailing.notify")

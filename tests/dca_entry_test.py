@@ -37,6 +37,19 @@ def _make_cfg(**overrides) -> Config:
 
 
 class TestDCAEntrySkill(unittest.TestCase):
+    def setUp(self) -> None:
+        for target in (
+            "skills.common.record_trade",
+            "skills.partial_tp_trailing.save_state",
+            "skills.partial_tp_trailing.clear_state",
+            "skills.partial_tp_trailing.record_trade",
+            "skills.step_trailing.save_state",
+            "skills.step_trailing.clear_state",
+        ):
+            patcher = patch(target)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     @patch("skills.dca_entry.notify")
     def test_three_tranches_split_and_stepped_drops(self, mock_notify: MagicMock) -> None:
         client = MagicMock()

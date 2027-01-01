@@ -27,6 +27,16 @@ def _make_cfg(**overrides) -> Config:
 
 
 class TestStepTrailingSkill(unittest.TestCase):
+    def setUp(self) -> None:
+        for target in (
+            "skills.step_trailing.save_state",
+            "skills.step_trailing.clear_state",
+            "skills.common.record_trade",
+        ):
+            patcher = patch(target)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     @patch("skills.step_trailing.notify")
     def test_steps_sl_through_multiple_levels_then_switches_to_trailing(self, mock_notify: MagicMock) -> None:
         client = MagicMock()

@@ -140,6 +140,7 @@ class TestStatePersistence(unittest.TestCase):
                 mock_save.assert_called_once()
                 mock_clear.assert_called_once()
 
+    @patch("skills.partial_tp_trailing.record_trade")
     @patch("skills.common.record_trade")
     @patch("skills.partial_tp_trailing.notify")
     @patch("skills.partial_tp_trailing.clear_state")
@@ -149,7 +150,8 @@ class TestStatePersistence(unittest.TestCase):
         mock_save: MagicMock,
         mock_clear: MagicMock,
         _mock_notify: MagicMock,
-        _mock_record: MagicMock,
+        mock_common_record: MagicMock,
+        mock_partial_record: MagicMock,
     ) -> None:
         client = MagicMock()
         client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "sl0", "sCode": "0"}]}
@@ -165,6 +167,8 @@ class TestStatePersistence(unittest.TestCase):
         self.assertEqual([p["algo_id"] for p in saved_payloads], ["sl0", "tr0"])
         self.assertEqual([p["order_type"] for p in saved_payloads], ["stop_loss", "trailing_stop"])
         mock_clear.assert_called_once()
+        mock_partial_record.assert_called_once()
+        mock_common_record.assert_called_once()
 
 
 class TestTradeJournalAndSummary(unittest.TestCase):
@@ -254,6 +258,44 @@ class TestTradeJournalAndSummary(unittest.TestCase):
             with self.assertRaises(ValueError):
                 summarize_trades(days=0, path=trades_path, now=now)
 
+    def test_summarize_trades_filters_by_demo_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trades_path = Path(tmp) / "logs" / "trades.jsonl"
+            now = datetime(2026, 4, 15, 12, 0, 0, tzinfo=timezone.utc)
+
+            record_trade(
+                {"timestamp": (now - timedelta(hours=3)).isoformat(), "symbol": "BTC-USDT", "pnl_usd": 20.0, "demo": True},
+                path=trades_path,
+            )
+            record_trade(
+                {"timestamp": (now - timedelta(hours=2)).isoformat(), "symbol": "ETH-USDT", "pnl_usd": -5.0, "demo": False},
+                path=trades_path,
+            )
+            record_trade(
+                {"timestamp": (now - timedelta(hours=1)).isoformat(), "symbol": "SOL-USDT", "pnl_usd": 12.0, "demo": False},
+                path=trades_path,
+            )
+            # Bản ghi cũ không có trường demo -> chỉ tính khi demo=None
+            record_trade(
+                {"timestamp": (now - timedelta(minutes=30)).isoformat(), "symbol": "XRP-USDT", "pnl_usd": 3.0},
+                path=trades_path,
+            )
+
+            all_sum = summarize_trades(days=1, demo=None, path=trades_path, now=now)
+            self.assertEqual(all_sum["total_trades"], 4)
+            self.assertAlmostEqual(all_sum["total_pnl_usd"], 30.0, places=4)
+
+            demo_sum = summarize_trades(days=1, demo=True, path=trades_path, now=now)
+            self.assertEqual(demo_sum["total_trades"], 1)
+            self.assertEqual(demo_sum["wins"], 1)
+            self.assertAlmostEqual(demo_sum["total_pnl_usd"], 20.0, places=4)
+
+            live_sum = summarize_trades(days=1, demo=False, path=trades_path, now=now)
+            self.assertEqual(live_sum["total_trades"], 2)
+            self.assertEqual(live_sum["wins"], 1)
+            self.assertAlmostEqual(live_sum["win_rate"], 50.0, places=2)
+            self.assertAlmostEqual(live_sum["total_pnl_usd"], 7.0, places=4)
+
     @patch("skills.common.notify")
     @patch("skills.common.record_trade")
     def test_notify_algo_filled_records_trade_when_execution_data_complete(
@@ -313,28 +355,32 @@ class TestTradeJournalAndSummary(unittest.TestCase):
             "total_pnl_usd": 25.0,
             "total_pnl_vnd": 645000.0,
         }
-        fake_dash = MagicMock()
-        fake_dash._closing = True
-        fake_dash.webhook_var.get.return_value = "https://discord.example/hook"
-        fake_dash.bell_var.get.return_value = False
+        for is_demo, mode_tag in ((True, "Demo"), (False, "Live")):
+            with self.subTest(demo=is_demo):
+                mock_summarize.reset_mock()
+                mock_notify.reset_mock()
+                fake_dash = MagicMock()
+                fake_dash._closing = True
+                fake_dash.webhook_var.get.return_value = "https://discord.example/hook"
+                fake_dash.bell_var.get.return_value = False
+                fake_dash.demo_var.get.return_value = is_demo
 
-        done = threading.Event()
-        orig_notify = mock_notify.side_effect
+                done = threading.Event()
 
-        def _capture(*args, **kwargs):
-            done.set()
-            return True if orig_notify is None else orig_notify(*args, **kwargs)
+                def _capture(*_args, **_kwargs):
+                    done.set()
+                    return True
 
-        mock_notify.side_effect = _capture
-        gui.BotDashboard._send_trade_summary(fake_dash, 7, "Báo cáo tuần (7 ngày)")
-        self.assertTrue(done.wait(timeout=2.0))
+                mock_notify.side_effect = _capture
+                gui.BotDashboard._send_trade_summary(fake_dash, 7, "Báo cáo tuần (7 ngày)")
+                self.assertTrue(done.wait(timeout=2.0))
 
-        mock_summarize.assert_called_once_with(days=7)
-        mock_notify.assert_called_once()
-        sent_msg = mock_notify.call_args.args[1]
-        self.assertIn("**Báo cáo tuần (7 ngày)**", sent_msg)
-        self.assertIn("🟢", sent_msg)
-        self.assertIn("**+$25.00**", sent_msg)
+                mock_summarize.assert_called_once_with(days=7, demo=is_demo)
+                mock_notify.assert_called_once()
+                sent_msg = mock_notify.call_args.args[1]
+                self.assertIn(f"**Báo cáo tuần (7 ngày) [{mode_tag}]**", sent_msg)
+                self.assertIn("🟢", sent_msg)
+                self.assertIn("**+$25.00**", sent_msg)
 
 
 class TestOKXPriceFeed(unittest.TestCase):

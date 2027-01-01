@@ -23,6 +23,19 @@ from skills.trend_filter import TrendResult, TrendSnapshot
 
 
 class TestCommonConfigAndGui(unittest.TestCase):
+    def setUp(self) -> None:
+        for target in (
+            "skills.common.record_trade",
+            "skills.partial_tp_trailing.save_state",
+            "skills.partial_tp_trailing.clear_state",
+            "skills.partial_tp_trailing.record_trade",
+            "skills.step_trailing.save_state",
+            "skills.step_trailing.clear_state",
+        ):
+            patcher = patch(target)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_round_to_step_rounds_down_with_decimal(self) -> None:
         self.assertEqual(round_to_step(49500.789, "0.1"), Decimal("49500.7"))
         self.assertEqual(round_to_step(Decimal("0.009999"), Decimal("0.0001")), Decimal("0.0099"))
