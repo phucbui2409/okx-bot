@@ -12,6 +12,8 @@ class OKXClient:
     """Minimal, keep-alive OKX v5 REST client."""
 
     BASE_URL = "https://www.okx.com"
+    _DEFAULT_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+    _TRANSIENT_PRICE_ERRORS = (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.RemoteProtocolError)
     _ERROR_HINTS: dict[str, str] = {
         "50101": "API Key không khớp môi trường Demo/Live (kiểm tra lại Chế độ Demo / OKX_DEMO).",
         "50105": "Sai Passphrase (kiểm tra lại OKX_PASSPHRASE trong .env).",
@@ -31,8 +33,18 @@ class OKXClient:
         self.secret_key = secret_key.strip()
         self.passphrase = passphrase.strip()
         self.demo = demo
-        self._client = httpx.Client(base_url=self.BASE_URL, timeout=5.0)
+        self._client = self._new_client()
         self._instrument_filters_cache: dict[str, dict[str, str]] = {}
+
+    def _new_client(self) -> httpx.Client:
+        return httpx.Client(base_url=self.BASE_URL, timeout=self._DEFAULT_TIMEOUT)
+
+    def reset_client(self) -> None:
+        try:
+            self._client.close()
+        except Exception:
+            pass
+        self._client = self._new_client()
 
     def close(self) -> None:
         self._client.close()
@@ -104,7 +116,11 @@ class OKXClient:
     def get_last_price(self, inst_id: str) -> float:
         path = f"/api/v5/market/ticker?instId={inst_id}"
         headers = {"x-simulated-trading": "1"} if self.demo else {}
-        resp = self._client.get(path, headers=headers)
+        try:
+            resp = self._client.get(path, headers=headers)
+        except self._TRANSIENT_PRICE_ERRORS:
+            self.reset_client()
+            resp = self._client.get(path, headers=headers)
         data = self._handle_response(resp, "get_last_price")
         return float(data["data"][0]["last"])
 

@@ -222,6 +222,61 @@ class TestOKXClient(unittest.TestCase):
         with self.assertRaises(httpx.HTTPStatusError):
             OKXClient._handle_response(resp, "place_stop_loss", check_item_code=True)
 
+    def test_get_last_price_resets_client_and_retries_once_on_read_timeout(self) -> None:
+        client = OKXClient("k", "secret", "p", demo=True)
+        try:
+            self.assertEqual(client._client.timeout, httpx.Timeout(10.0, connect=5.0))
+
+            old_client = MagicMock()
+            old_client.get.side_effect = httpx.ReadTimeout("The read operation timed out")
+
+            req = httpx.Request("GET", "https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT")
+            ok_resp = httpx.Response(200, request=req, json={"code": "0", "data": [{"last": "68000.5"}]})
+            new_client = MagicMock()
+            new_client.get.return_value = ok_resp
+
+            client._client.close()
+            client._client = old_client
+            client._new_client = MagicMock(return_value=new_client)
+
+            price = client.get_last_price("BTC-USDT")
+
+            self.assertEqual(price, 68000.5)
+            old_client.get.assert_called_once_with(
+                "/api/v5/market/ticker?instId=BTC-USDT",
+                headers={"x-simulated-trading": "1"},
+            )
+            old_client.close.assert_called_once()
+            client._new_client.assert_called_once()
+            self.assertIs(client._client, new_client)
+            new_client.get.assert_called_once_with(
+                "/api/v5/market/ticker?instId=BTC-USDT",
+                headers={"x-simulated-trading": "1"},
+            )
+        finally:
+            client.close()
+
+    def test_get_last_price_raises_when_retry_also_times_out(self) -> None:
+        client = OKXClient("k", "secret", "p", demo=False)
+        try:
+            old_client = MagicMock()
+            old_client.get.side_effect = httpx.ReadTimeout("first timeout")
+            new_client = MagicMock()
+            new_client.get.side_effect = httpx.ReadTimeout("second timeout")
+
+            client._client.close()
+            client._client = old_client
+            client._new_client = MagicMock(return_value=new_client)
+
+            with self.assertRaises(httpx.ReadTimeout):
+                client.get_last_price("BTC-USDT")
+
+            old_client.close.assert_called_once()
+            client._new_client.assert_called_once()
+            new_client.get.assert_called_once_with("/api/v5/market/ticker?instId=BTC-USDT", headers={})
+        finally:
+            client.close()
+
 
 if __name__ == "__main__":
     unittest.main()
