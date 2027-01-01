@@ -158,6 +158,12 @@ class TestTrendFilterSkill(unittest.TestCase):
             {"trend_rsi_min": float("nan")},
             {"trend_rsi_max": float("inf")},
             {"trend_htf_bar": "2m"},
+            {"trend_timeframe": "15m", "trend_htf_bar": "5m"},
+            {"trend_timeframe": "15m", "trend_htf_bar": "15m"},
+            {"trend_timeframe": "1H", "trend_htf_bar": "30m"},
+            {"trend_timeframe": "1H", "trend_htf_bar": "1H"},
+            {"trend_timeframe": "4H", "trend_htf_bar": "2H"},
+            {"trend_timeframe": "4H", "trend_htf_bar": "4H"},
             {"trend_vol_ratio": -0.1},
             {"trend_vol_ratio": float("nan")},
             {"trend_vol_ratio": float("inf")},
@@ -168,6 +174,16 @@ class TestTrendFilterSkill(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     TrendFilterSkill(client, _make_cfg(**bad)).validate()
+
+        # Các khung HTF hợp lệ lớn hơn khung chính (gồm 2H, 1D và tắt bằng "") phải pass validate()
+        for ok in (
+            {"trend_timeframe": "15m", "trend_htf_bar": ""},
+            {"trend_timeframe": "15m", "trend_htf_bar": "1H"},
+            {"trend_timeframe": "1H", "trend_htf_bar": "2H"},
+            {"trend_timeframe": "4H", "trend_htf_bar": "1D"},
+        ):
+            with self.subTest(ok=ok):
+                TrendFilterSkill(client, _make_cfg(**ok)).validate()
 
     @patch("skills.trend_filter.notify")
     def test_run_passes_immediately_and_notifies_discord(self, mock_notify: MagicMock) -> None:
@@ -298,14 +314,20 @@ class TestTrendFilterSkill(unittest.TestCase):
         mock_notify.assert_called_once()
         self.assertIn("HTF(1H): **OK**", mock_notify.call_args.args[1])
 
-        # 3) trend_htf_bar == trend_timeframe -> không gọi thêm khung lớn
+        # 3) trend_htf_bar == "" -> tắt HTF, không gọi thêm khung lớn
         mock_notify.reset_mock()
-        client_same = MagicMock()
-        client_same.get_candles.return_value = ltf_ok
-        cfg_same = _make_cfg(trend_timeframe="1H", trend_htf_bar="1H", trend_vol_ratio=0.0)
-        res_same = TrendFilterSkill(client_same, cfg_same).run(max_ticks=1)
-        self.assertEqual(res_same.status, "passed")
-        client_same.get_candles.assert_called_once_with("BTC-USDT", bar="1H", limit=100, closed_only=True)
+        client_off = MagicMock()
+        client_off.get_candles.return_value = ltf_ok
+        cfg_off = _make_cfg(trend_timeframe="1H", trend_htf_bar="", trend_vol_ratio=0.0)
+        res_off = TrendFilterSkill(client_off, cfg_off).run(max_ticks=1)
+        self.assertEqual(res_off.status, "passed")
+        client_off.get_candles.assert_called_once_with("BTC-USDT", bar="1H", limit=100, closed_only=True)
+
+        # 4) trend_htf_bar <= trend_timeframe -> bị chặn ngay tại validate()
+        for tf, htf in (("1H", "1H"), ("1H", "30m"), ("15m", "5m")):
+            with self.subTest(tf=tf, htf=htf):
+                with self.assertRaisesRegex(ValueError, "TREND_HTF_BAR"):
+                    TrendFilterSkill(MagicMock(), _make_cfg(trend_timeframe=tf, trend_htf_bar=htf)).run(max_ticks=1)
 
     @patch("skills.trend_filter.notify")
     def test_volume_filter_blocks_low_volume_passes_sufficient_and_falls_back_on_legacy_client(

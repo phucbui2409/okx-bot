@@ -19,6 +19,16 @@ from skills.common import _fmt_price, _wait
 log = logging.getLogger(__name__)
 
 SUPPORTED_TIMEFRAMES: tuple[str, ...] = ("5m", "15m", "30m", "1H", "4H")
+SUPPORTED_HTF_BARS: tuple[str, ...] = ("15m", "30m", "1H", "2H", "4H", "1D")
+_BAR_MINUTES: dict[str, int] = {
+    "5m": 5,
+    "15m": 15,
+    "30m": 30,
+    "1H": 60,
+    "2H": 120,
+    "4H": 240,
+    "1D": 1440,
+}
 MIN_TREND_POLL_SEC = 15.0
 MAX_CANDLE_LIMIT = 300
 VOL_AVG_WINDOW = 20
@@ -176,10 +186,18 @@ class TrendFilterSkill:
     def validate(self) -> None:
         cfg = self.cfg
         allowed = ", ".join(SUPPORTED_TIMEFRAMES)
+        allowed_htf = ", ".join(SUPPORTED_HTF_BARS)
         if cfg.trend_timeframe not in SUPPORTED_TIMEFRAMES:
             raise ValueError(f"TREND_TIMEFRAME không hợp lệ: '{cfg.trend_timeframe}' (chọn: {allowed})")
-        if cfg.trend_htf_bar and cfg.trend_htf_bar not in SUPPORTED_TIMEFRAMES:
-            raise ValueError(f"TREND_HTF_BAR không hợp lệ: '{cfg.trend_htf_bar}' (chọn: {allowed} hoặc để trống)")
+        if cfg.trend_htf_bar:
+            if cfg.trend_htf_bar not in _BAR_MINUTES:
+                raise ValueError(
+                    f"TREND_HTF_BAR không hợp lệ: '{cfg.trend_htf_bar}' (chọn: {allowed_htf} hoặc để trống)"
+                )
+            if _BAR_MINUTES[cfg.trend_htf_bar] <= _BAR_MINUTES[cfg.trend_timeframe]:
+                raise ValueError(
+                    f"TREND_HTF_BAR ({cfg.trend_htf_bar}) phải lớn hơn khung chính TREND_TIMEFRAME ({cfg.trend_timeframe})"
+                )
         for field_name, val in (
             ("TREND_EMA_FAST", cfg.trend_ema_fast),
             ("TREND_EMA_SLOW", cfg.trend_ema_slow),
@@ -259,7 +277,7 @@ class TrendFilterSkill:
         candle_limit = self._candle_limit()
         min_candles = max(cfg.trend_ema_slow, cfg.trend_rsi_period + 1)
         poll_sec = self._poll_sleep_sec()
-        htf_enabled = bool(cfg.trend_htf_bar and cfg.trend_htf_bar != cfg.trend_timeframe)
+        htf_enabled = bool(cfg.trend_htf_bar)
 
         log.info(
             "Start %s | %s bar=%s HTF=%s EMA(%d/%d) RSI(%d: %g..%g) Vol=%s poll=%ss",

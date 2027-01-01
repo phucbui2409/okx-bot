@@ -35,6 +35,9 @@ class TestCommonConfigAndGui(unittest.TestCase):
             patcher = patch(target)
             patcher.start()
             self.addCleanup(patcher.stop)
+        ws_patcher = patch("core.ws_feed.websockets", None)
+        ws_patcher.start()
+        self.addCleanup(ws_patcher.stop)
 
     def test_round_to_step_rounds_down_with_decimal(self) -> None:
         self.assertEqual(round_to_step(49500.789, "0.1"), Decimal("49500.7"))
@@ -796,6 +799,183 @@ class TestCommonConfigAndGui(unittest.TestCase):
         self.assertIn("🔴", ptp_final_msg)
         self.assertIn("**-$3.00**", ptp_final_msg)
         self.assertIn("**-77,348 đ**", ptp_final_msg)
+
+    @patch("gui.load_state")
+    def test_gui_check_saved_state_warns_when_previous_state_exists(self, mock_load_state: MagicMock) -> None:
+        fake_dashboard = MagicMock()
+
+        # 1) Không có state cũ -> trả về None và không ghi cảnh báo
+        mock_load_state.return_value = None
+        self.assertIsNone(gui.BotDashboard._check_saved_state(fake_dashboard))
+        mock_load_state.assert_called_once_with()
+
+        # 2) Có state cũ từ phiên trước -> ghi 1 dòng WARNING chứa symbol, skill, algo_id
+        mock_load_state.reset_mock()
+        saved = {
+            "symbol": "ETH-USDT",
+            "skill": "step_trailing",
+            "algo_id": "algo_999",
+            "status": "sl_active",
+            "sl_price": "2950",
+        }
+        mock_load_state.return_value = saved
+        with self.assertLogs(level="WARNING") as cm:
+            result = gui.BotDashboard._check_saved_state(fake_dashboard)
+        self.assertEqual(result, saved)
+        mock_load_state.assert_called_once_with()
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("ETH-USDT", cm.output[0])
+        self.assertIn("step_trailing", cm.output[0])
+        self.assertIn("algo_999", cm.output[0])
+
+    @patch("gui.StepTrailingSkill")
+    @patch("gui.OKXPriceFeed")
+    @patch("gui.OKXClient")
+    def test_gui_worker_uses_price_feed_proxy_and_always_stops_feed(
+        self,
+        mock_client_cls: MagicMock,
+        mock_feed_cls: MagicMock,
+        mock_step_cls: MagicMock,
+    ) -> None:
+        fake_dashboard = MagicMock()
+        fake_dashboard._closing = True
+        fake_dashboard._stop_event = threading.Event()
+        fake_dashboard._build_skill = gui.BotDashboard._build_skill.__get__(fake_dashboard, gui.BotDashboard)
+
+        mock_feed = mock_feed_cls.return_value
+        mock_feed.start.return_value = True
+        mock_feed.get_last_price.return_value = 50555.0
+        mock_client = mock_client_cls.return_value
+        mock_client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "sl1"}]}
+
+        captured_client = {}
+
+        def _fake_step_init(skill_client, _cfg):
+            captured_client["proxy"] = skill_client
+            inst = MagicMock()
+            inst.name = "step_trailing"
+            inst.run.return_value = "sl_filled"
+            return inst
+
+        mock_step_cls.side_effect = _fake_step_init
+
+        cfg = self._make_trailing_cfg()
+        gui.BotDashboard._run_worker(fake_dashboard, cfg)
+
+        mock_feed_cls.assert_called_once_with(mock_client, "BTC-USDT", demo=True)
+        mock_feed.start.assert_called_once()
+        mock_feed.stop.assert_called_once()
+        mock_client.close.assert_called_once()
+
+        # Proxy định tuyến get_last_price qua OKXPriceFeed và chuyển tiếp các method khác sang OKXClient
+        proxy = captured_client["proxy"]
+        self.assertEqual(proxy.get_last_price("BTC-USDT"), 50555.0)
+        mock_feed.get_last_price.assert_called_once_with("BTC-USDT")
+        mock_client.get_last_price.assert_not_called()
+        self.assertEqual(proxy.place_stop_loss("BTC-USDT", "0.02", "49500"), {"code": "0", "data": [{"algoId": "sl1"}]})
+
+        # Khi skill raise lỗi giữa chừng -> feed.stop() và client.close() vẫn được gọi trong finally
+        mock_feed.stop.reset_mock()
+        mock_client.close.reset_mock()
+        mock_step_cls.side_effect = RuntimeError("boom")
+        with patch("gui.notify"):
+            gui.BotDashboard._run_worker(fake_dashboard, cfg)
+        mock_feed.stop.assert_called_once()
+        mock_client.close.assert_called_once()
+
+    @patch("gui.save_env_values")
+    @patch("gui.load_config")
+    def test_gui_trend_htf_and_vol_ratio_sync_parse_and_save(
+        self,
+        mock_load_config: MagicMock,
+        mock_save_env: MagicMock,
+    ) -> None:
+        self.assertEqual(gui.HTF_OPTIONS, ("", "15m", "30m", "1H", "2H", "4H", "1D"))
+        mock_load_config.return_value = self._make_trailing_cfg()
+
+        class _Var:
+            def __init__(self, val) -> None:
+                self._val = val
+
+            def get(self):
+                return self._val
+
+        fake_dash = MagicMock()
+        fake_dash._selected_skill_id = gui.BotDashboard._selected_skill_id.__get__(fake_dash, gui.BotDashboard)
+        fake_dash.skill_var = _Var(gui.SKILL_ID_TO_LABEL["step_trailing"])
+        fake_dash.demo_var = _Var(True)
+        fake_dash.dca_var = _Var(True)
+        fake_dash.trend_var = _Var(True)
+        fake_dash.webhook_var = _Var("")
+        fake_dash.bell_var = _Var(False)
+        fake_dash.api_key_var = _Var("k")
+        fake_dash.secret_key_var = _Var("s")
+        fake_dash.passphrase_var = _Var("p")
+        fake_dash.entries = {
+            k: MagicMock()
+            for k in (
+                "PARTIAL_PCT",
+                "SL_STEPS",
+                "DCA_TOTAL_USDT",
+                "DCA_RATIOS",
+                "DCA_DROP_PCT",
+                "ENTRY_PRICE",
+                "SIZE_BASE",
+                "TREND_EMA_FAST",
+                "TREND_EMA_SLOW",
+                "TREND_RSI_PERIOD",
+                "TREND_RSI_MIN",
+                "TREND_RSI_MAX",
+                "TREND_VOL_RATIO",
+            )
+        }
+        fake_dash.vars = {
+            "SYMBOL": _Var("BTC-USDT"),
+            "DCA_TOTAL_USDT": _Var("1000"),
+            "DCA_RATIOS": _Var("50,50"),
+            "DCA_DROP_PCT": _Var("0.8"),
+            "ENTRY_PRICE": _Var(""),
+            "SIZE_BASE": _Var(""),
+            "SL_PCT": _Var("1.0"),
+            "PARTIAL_PCT": _Var("50.0"),
+            "SL_STEPS": _Var("1.0:0.25"),
+            "TRIGGER_PCT": _Var("4.0"),
+            "CALLBACK_PCT": _Var("0.8"),
+            "POLL_INTERVAL_SEC": _Var("1.0"),
+            "TREND_TIMEFRAME": _Var("15m"),
+            "TREND_EMA_FAST": _Var("9"),
+            "TREND_EMA_SLOW": _Var("21"),
+            "TREND_RSI_PERIOD": _Var("14"),
+            "TREND_RSI_MIN": _Var("35"),
+            "TREND_RSI_MAX": _Var("68"),
+            "TREND_HTF_BAR": _Var("2H"),
+            "TREND_VOL_RATIO": _Var("1.25"),
+        }
+
+        # Sync enable/disable khi trend bật rồi tắt
+        gui.BotDashboard._sync_skill_fields(fake_dash)
+        fake_dash.trend_htf_combo.configure.assert_called_with(state="readonly")
+        fake_dash.entries["TREND_VOL_RATIO"].configure.assert_called_with(state="normal")
+
+        fake_dash.trend_var = _Var(False)
+        gui.BotDashboard._sync_skill_fields(fake_dash)
+        fake_dash.trend_htf_combo.configure.assert_called_with(state="disabled")
+        fake_dash.entries["TREND_VOL_RATIO"].configure.assert_called_with(state="disabled")
+
+        # Parse & Save lưu đủ TREND_HTF_BAR và TREND_VOL_RATIO vào .env (qua mock)
+        fake_dash.trend_var = _Var(True)
+        fake_dash._parse_cfg = gui.BotDashboard._parse_cfg.__get__(fake_dash, gui.BotDashboard)
+        cfg = fake_dash._parse_cfg()
+        self.assertIsNotNone(cfg)
+        assert cfg is not None
+        self.assertEqual(cfg.trend_htf_bar, "2H")
+        self.assertAlmostEqual(cfg.trend_vol_ratio, 1.25, places=6)
+
+        gui.BotDashboard._save_skill_cfg(fake_dash)
+        mock_save_env.assert_called_once()
+        saved_updates = mock_save_env.call_args.args[0]
+        self.assertEqual(saved_updates["TREND_HTF_BAR"], "2H")
+        self.assertEqual(saved_updates["TREND_VOL_RATIO"], "1.25")
 
 
 if __name__ == "__main__":

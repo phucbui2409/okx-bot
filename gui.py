@@ -13,20 +13,26 @@ from core.config import (
     DEFAULT_ENV_PATH,
     DEFAULT_TREND_EMA_FAST,
     DEFAULT_TREND_EMA_SLOW,
+    DEFAULT_TREND_HTF_BAR,
     DEFAULT_TREND_RSI_MAX,
     DEFAULT_TREND_RSI_MIN,
     DEFAULT_TREND_RSI_PERIOD,
     DEFAULT_TREND_TIMEFRAME,
+    DEFAULT_TREND_VOL_RATIO,
     Config,
     load_config,
 )
 from core.notifier import notify
 from core.okx_client import OKXClient
+from core.state import load_state
 from core.trade_journal import format_summary_message, summarize_trades
+from core.ws_feed import OKXPriceFeed
 from skills.dca_entry import DCAEntrySkill
 from skills.partial_tp_trailing import PartialTPTrailingSkill
 from skills.step_trailing import StepTrailingSkill
-from skills.trend_filter import SUPPORTED_TIMEFRAMES, TrendFilterSkill
+from skills.trend_filter import SUPPORTED_HTF_BARS, SUPPORTED_TIMEFRAMES, TrendFilterSkill
+
+HTF_OPTIONS: tuple[str, ...] = ("", *SUPPORTED_HTF_BARS)
 
 MAX_LOG_LINES = 500
 DEFAULT_LOG_PATH = DEFAULT_ENV_PATH.parent / "logs" / "bot.log"
@@ -80,6 +86,22 @@ def save_env_values(updates: dict[str, str]) -> None:
     DEFAULT_ENV_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+class _FeedClientProxy:
+    """Thin proxy routing get_last_price() through OKXPriceFeed (WS with REST fallback)."""
+
+    __slots__ = ("_client", "_feed")
+
+    def __init__(self, client: OKXClient, feed: OKXPriceFeed) -> None:
+        self._client = client
+        self._feed = feed
+
+    def get_last_price(self, inst_id: str) -> float:
+        return self._feed.get_last_price(inst_id)
+
+    def __getattr__(self, name: str):
+        return getattr(self._client, name)
+
+
 class TextLogHandler(logging.Handler):
     def __init__(self, widget: scrolledtext.ScrolledText, is_closing) -> None:
         super().__init__()
@@ -114,8 +136,8 @@ class BotDashboard(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("OKX Bot — Bảng điều khiển")
-        self.geometry("640x780")
-        self.minsize(580, 720)
+        self.geometry("640x810")
+        self.minsize(580, 740)
         self.resizable(True, True)
         try:
             self.state("zoomed")
@@ -150,6 +172,30 @@ class BotDashboard(tk.Tk):
         root_logger = logging.getLogger()
         root_logger.addHandler(self._text_handler)
         root_logger.setLevel(logging.INFO)
+
+        self._check_saved_state()
+
+    def _check_saved_state(self) -> dict[str, object] | None:
+        state = load_state()
+        if not state:
+            return None
+        symbol = state.get("symbol") or "?"
+        skill = state.get("skill") or "?"
+        algo_id = state.get("algo_id") or "?"
+        status = state.get("status") or ""
+        sl_price = state.get("sl_price")
+        extra = f" | status={status}" if status else ""
+        if sl_price is not None and str(sl_price) != "":
+            extra += f" | SL={sl_price}"
+        logging.warning(
+            "⚠️ Phát hiện trạng thái chưa đóng từ phiên trước: symbol=%s | skill=%s | algo_id=%s%s "
+            "— Hãy kiểm tra lệnh đang mở trên OKX trước khi chạy lại!",
+            symbol,
+            skill,
+            algo_id,
+            extra,
+        )
+        return state
 
     def _on_close(self) -> None:
         self._closing = True
@@ -250,6 +296,28 @@ class BotDashboard(tk.Tk):
         self.entries["TREND_RSI_MAX"] = ttk.Entry(trend_row2, textvariable=self.vars["TREND_RSI_MAX"], width=5)
         self.entries["TREND_RSI_MAX"].pack(side="left")
 
+        # Hàng gọn 3: Khung HTF + Tỷ lệ Vol
+        ttk.Label(f, text="Khung HTF / Vol:").grid(row=6, column=0, sticky="w", pady=3, padx=(0, 8))
+        trend_row3 = ttk.Frame(f)
+        trend_row3.grid(row=6, column=1, columnspan=2, sticky="w", pady=3)
+        ttk.Label(trend_row3, text="Khung HTF:").pack(side="left", padx=(0, 4))
+        initial_htf = self.cfg.trend_htf_bar if self.cfg.trend_htf_bar in HTF_OPTIONS else DEFAULT_TREND_HTF_BAR
+        self.vars["TREND_HTF_BAR"] = tk.StringVar(value=initial_htf)
+        self.trend_htf_combo = ttk.Combobox(
+            trend_row3,
+            textvariable=self.vars["TREND_HTF_BAR"],
+            values=HTF_OPTIONS,
+            state="readonly",
+            width=6,
+        )
+        self.trend_htf_combo.pack(side="left", padx=(0, 10))
+        ttk.Label(trend_row3, text="Tỷ lệ Vol:").pack(side="left", padx=(0, 4))
+        self.vars["TREND_VOL_RATIO"] = tk.StringVar(value=f"{self.cfg.trend_vol_ratio:g}")
+        self.entries["TREND_VOL_RATIO"] = ttk.Entry(
+            trend_row3, textvariable=self.vars["TREND_VOL_RATIO"], width=6
+        )
+        self.entries["TREND_VOL_RATIO"].pack(side="left")
+
         fields = [
             ("SYMBOL", "Cặp giao dịch", str(self.cfg.symbol)),
             (
@@ -268,7 +336,7 @@ class BotDashboard(tk.Tk):
             ("CALLBACK_PCT", "Độ hồi bán Trailing (%)", str(self.cfg.callback_pct)),
             ("POLL_INTERVAL_SEC", "Chu kỳ kiểm tra giá (giây)", str(self.cfg.poll_interval_sec)),
         ]
-        for i, (key, label, val) in enumerate(fields, start=6):
+        for i, (key, label, val) in enumerate(fields, start=7):
             ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=3, padx=(0, 8))
             var = tk.StringVar(value=val)
             self.vars[key] = var
@@ -278,7 +346,7 @@ class BotDashboard(tk.Tk):
 
         self._sync_skill_fields()
 
-        next_row = len(fields) + 6
+        next_row = len(fields) + 7
         btn_frame = ttk.Frame(f)
         btn_frame.grid(row=next_row, column=0, columnspan=3, sticky="w", pady=10)
         self.btn_start = ttk.Button(btn_frame, text="▶ Chạy Skill", command=self._start_skill)
@@ -314,8 +382,16 @@ class BotDashboard(tk.Tk):
 
         self.trend_check.configure(state="normal" if dca_on else "disabled")
         self.trend_tf_combo.configure(state="readonly" if trend_active else "disabled")
+        self.trend_htf_combo.configure(state="readonly" if trend_active else "disabled")
         trend_state = "normal" if trend_active else "disabled"
-        for key in ("TREND_EMA_FAST", "TREND_EMA_SLOW", "TREND_RSI_PERIOD", "TREND_RSI_MIN", "TREND_RSI_MAX"):
+        for key in (
+            "TREND_EMA_FAST",
+            "TREND_EMA_SLOW",
+            "TREND_RSI_PERIOD",
+            "TREND_RSI_MIN",
+            "TREND_RSI_MAX",
+            "TREND_VOL_RATIO",
+        ):
             self.entries[key].configure(state=trend_state)
 
     def _build_webhook_tab(self) -> None:
@@ -437,23 +513,27 @@ class BotDashboard(tk.Tk):
             trend_active = dca_on and trend_on
             tf_raw = self.vars["TREND_TIMEFRAME"].get().strip()
             trend_tf = tf_raw if (trend_active or tf_raw) else DEFAULT_TREND_TIMEFRAME
+            htf_raw = self.vars["TREND_HTF_BAR"].get().strip()
             ema_fast_raw = self.vars["TREND_EMA_FAST"].get().strip()
             ema_slow_raw = self.vars["TREND_EMA_SLOW"].get().strip()
             rsi_period_raw = self.vars["TREND_RSI_PERIOD"].get().strip()
             rsi_min_raw = self.vars["TREND_RSI_MIN"].get().strip()
             rsi_max_raw = self.vars["TREND_RSI_MAX"].get().strip()
+            vol_ratio_raw = self.vars["TREND_VOL_RATIO"].get().strip()
             if trend_active:
                 trend_ema_fast = int(ema_fast_raw)
                 trend_ema_slow = int(ema_slow_raw)
                 trend_rsi_period = int(rsi_period_raw)
                 trend_rsi_min = float(rsi_min_raw)
                 trend_rsi_max = float(rsi_max_raw)
+                trend_vol_ratio = float(vol_ratio_raw)
             else:
                 trend_ema_fast = int(ema_fast_raw) if ema_fast_raw else DEFAULT_TREND_EMA_FAST
                 trend_ema_slow = int(ema_slow_raw) if ema_slow_raw else DEFAULT_TREND_EMA_SLOW
                 trend_rsi_period = int(rsi_period_raw) if rsi_period_raw else DEFAULT_TREND_RSI_PERIOD
                 trend_rsi_min = float(rsi_min_raw) if rsi_min_raw else DEFAULT_TREND_RSI_MIN
                 trend_rsi_max = float(rsi_max_raw) if rsi_max_raw else DEFAULT_TREND_RSI_MAX
+                trend_vol_ratio = float(vol_ratio_raw) if vol_ratio_raw else DEFAULT_TREND_VOL_RATIO
 
             return Config(
                 api_key=api_key,
@@ -483,8 +563,8 @@ class BotDashboard(tk.Tk):
                 trend_rsi_period=trend_rsi_period,
                 trend_rsi_min=trend_rsi_min,
                 trend_rsi_max=trend_rsi_max,
-                trend_htf_bar=fresh.trend_htf_bar,
-                trend_vol_ratio=fresh.trend_vol_ratio,
+                trend_htf_bar=htf_raw,
+                trend_vol_ratio=trend_vol_ratio,
             )
         except ValueError:
             messagebox.showerror("Sai định dạng", "Vui lòng chỉ nhập số (dùng dấu chấm '.' cho thập phân).")
@@ -520,6 +600,8 @@ class BotDashboard(tk.Tk):
                 "TREND_RSI_PERIOD": str(cfg.trend_rsi_period),
                 "TREND_RSI_MIN": f"{cfg.trend_rsi_min:g}",
                 "TREND_RSI_MAX": f"{cfg.trend_rsi_max:g}",
+                "TREND_HTF_BAR": cfg.trend_htf_bar,
+                "TREND_VOL_RATIO": f"{cfg.trend_vol_ratio:g}",
             }
         )
         logging.info(
@@ -620,7 +702,15 @@ class BotDashboard(tk.Tk):
         self.dca_check.configure(state="disabled")
         self.trend_check.configure(state="disabled")
         self.trend_tf_combo.configure(state="disabled")
-        for key in ("TREND_EMA_FAST", "TREND_EMA_SLOW", "TREND_RSI_PERIOD", "TREND_RSI_MIN", "TREND_RSI_MAX"):
+        self.trend_htf_combo.configure(state="disabled")
+        for key in (
+            "TREND_EMA_FAST",
+            "TREND_EMA_SLOW",
+            "TREND_RSI_PERIOD",
+            "TREND_RSI_MIN",
+            "TREND_RSI_MAX",
+            "TREND_VOL_RATIO",
+        ):
             self.entries[key].configure(state="disabled")
         self._worker = threading.Thread(target=self._run_worker, args=(cfg,), daemon=True)
         self._worker.start()
@@ -634,16 +724,20 @@ class BotDashboard(tk.Tk):
 
     def _run_worker(self, cfg: Config) -> None:
         client = OKXClient(cfg.api_key, cfg.secret_key, cfg.passphrase, demo=cfg.demo)
+        feed = OKXPriceFeed(client, cfg.symbol, demo=cfg.demo)
+        skill_client: OKXClient = _FeedClientProxy(client, feed)  # type: ignore[assignment]
         try:
+            if feed.start():
+                logging.info("⚡ Đã bật WebSocket ticker real-time cho %s (tự fallback REST khi mất kết nối).", cfg.symbol)
             run_cfg = cfg
             if cfg.dca_enabled:
                 preview_cfg = replace(cfg, entry_price=1.0, size_base=1.0)
-                self._build_skill(client, preview_cfg).validate()
-                dca_skill = DCAEntrySkill(client, cfg)
+                self._build_skill(skill_client, preview_cfg).validate()
+                dca_skill = DCAEntrySkill(skill_client, cfg)
                 dca_skill.validate()
                 trend_skill: TrendFilterSkill | None = None
                 if cfg.trend_filter_enabled:
-                    trend_skill = TrendFilterSkill(client, cfg)
+                    trend_skill = TrendFilterSkill(skill_client, cfg)
                     trend_skill.validate()
 
                 if trend_skill is not None:
@@ -693,7 +787,7 @@ class BotDashboard(tk.Tk):
                     run_cfg.entry_price,
                     run_cfg.size_base,
                 )
-            skill = self._build_skill(client, run_cfg)
+            skill = self._build_skill(skill_client, run_cfg)
             result = skill.run(stop_event=self._stop_event)
             logging.info("Hoàn tất skill [%s] | trạng thái=%s", skill.name, result)
         except Exception as exc:
@@ -701,7 +795,10 @@ class BotDashboard(tk.Tk):
             logging.error(err_msg)
             notify(cfg.discord_webhook_url, err_msg, bell_enabled=cfg.bell_enabled)
         finally:
-            client.close()
+            try:
+                feed.stop()
+            finally:
+                client.close()
             if not self._closing:
                 try:
                     self.after(0, self._reset_buttons)
