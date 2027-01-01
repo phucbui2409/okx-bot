@@ -176,8 +176,8 @@ class StepTrailingSkill:
         log.info("SL placed | algoId=%s triggerPx=%s", algo_id, current_sl_str)
         notify(
             cfg.discord_webhook_url,
-            f"📌 [{cfg.symbol}] Đã đặt lệnh Stop-Loss!\n"
-            f"Giá kích hoạt SL: {current_sl_str} | Số lượng: {sz} | algoId: {algo_id}",
+            f"📌 **[{cfg.symbol}]** Đã đặt lệnh Stop-Loss!\n"
+            f"**Giá kích hoạt SL:** {current_sl_str} | Số lượng: {sz}",
             bell_enabled=cfg.bell_enabled,
         )
 
@@ -249,8 +249,8 @@ class StepTrailingSkill:
                         return "trailing_failed"
 
                     msg = (
-                        f"🔔 [{cfg.symbol}] Đã hủy SL & đặt Trailing Stop bán!\n"
-                        f"Giá kích hoạt: {_fmt_num(last_price)} | Số lượng: {sz} | Callback: {_fmt_num(cfg.callback_pct)}%"
+                        f"🔔 **[{cfg.symbol}]** Đã hủy SL & đặt Trailing Stop bán!\n"
+                        f"**Giá kích hoạt:** {_fmt_num(last_price)} | Số lượng: {sz} | Callback: *{_fmt_num(cfg.callback_pct)}%*"
                     )
                     log.info("Trailing Stop placed | callbackRatio=%s", callback_ratio)
                     notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)

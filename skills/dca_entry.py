@@ -332,21 +332,20 @@ class DCAEntrySkill:
                     if filled_orders < total_orders:
                         next_target_price = _calc_price(fill_price, -cfg.dca_drop_pct)
                         msg = (
-                            f"🛒 [{cfg.symbol}] Đã mua DCA nhịp {filled_orders}/{total_orders}!\n"
-                            f"Chi: {quote_str} USDT | Giá khớp ~{_fmt_num(fill_price)} | "
-                            f"Coin: +{_fmt_num(base_bought)} (tổng {_fmt_num(total_base_size)})\n"
-                            f"Giá TB hiện tại: {_fmt_num(avg_now)} | "
-                            f"Nhịp tiếp theo khi giá <= {_fmt_num(next_target_price)} (-{_fmt_num(cfg.dca_drop_pct)}%) | "
-                            f"ordId: {ord_id}"
+                            f"🛒 **[{cfg.symbol}]** Đã mua DCA nhịp *{filled_orders}/{total_orders}*!\n"
+                            f"Chi: 🔴 {quote_str} USDT | Giá khớp ~{_fmt_num(fill_price)} | "
+                            f"🟢 Coin: +{_fmt_num(base_bought)} (**tổng** {_fmt_num(total_base_size)})\n"
+                            f"Giá TB hiện tại: **{_fmt_num(avg_now)}** | "
+                            f"Nhịp tiếp theo khi giá <= **{_fmt_num(next_target_price)}** (*-{_fmt_num(cfg.dca_drop_pct)}%*)"
                         )
                     else:
                         next_target_price = None
                         msg = (
-                            f"✅ [{cfg.symbol}] Hoàn tất DCA {filled_orders}/{total_orders} nhịp!\n"
-                            f"Nhịp cuối: {quote_str} USDT tại ~{_fmt_num(fill_price)} | ordId: {ord_id}\n"
-                            f"Tổng chi: {_fmt_num(total_quote_spent)} USDT | "
-                            f"Tổng coin: {_fmt_num(total_base_size)} | "
-                            f"Giá mua TB: {_fmt_num(avg_now)}"
+                            f"✅ **[{cfg.symbol}]** Hoàn tất DCA *{filled_orders}/{total_orders}* nhịp!\n"
+                            f"Nhịp cuối: 🔴 {quote_str} USDT tại ~{_fmt_num(fill_price)}\n"
+                            f"Tổng chi: 🔴 {_fmt_num(total_quote_spent)} USDT | "
+                            f"**Tổng coin:** 🟢 {_fmt_num(total_base_size)} | "
+                            f"Giá mua TB: **{_fmt_num(avg_now)}**"
                         )
                     log.info(
                         "DCA filled %d/%d | %s quote=%s price=%s avg=%s total_base=%s ordId=%s",
