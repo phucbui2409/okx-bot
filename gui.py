@@ -19,6 +19,7 @@ from core.config import (
     DEFAULT_TREND_RSI_PERIOD,
     DEFAULT_TREND_TIMEFRAME,
     DEFAULT_TREND_VOL_RATIO,
+    DEFAULT_WATCHLIST,
     Config,
     load_config,
 )
@@ -28,6 +29,7 @@ from core.state import load_state
 from core.trade_journal import format_summary_message, summarize_trades
 from core.ws_feed import OKXPriceFeed
 from skills.dca_entry import DCAEntrySkill
+from skills.market_scanner import MarketScannerSkill
 from skills.partial_tp_trailing import PartialTPTrailingSkill
 from skills.step_trailing import StepTrailingSkill
 from skills.trend_filter import SUPPORTED_HTF_BARS, SUPPORTED_TIMEFRAMES, TrendFilterSkill
@@ -318,6 +320,30 @@ class BotDashboard(tk.Tk):
         )
         self.entries["TREND_VOL_RATIO"].pack(side="left")
 
+        # Hàng gọn 4: Quét đa thị trường (Watchlist)
+        scanner_row = ttk.Frame(f)
+        scanner_row.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(4, 3))
+        self.scanner_var = tk.BooleanVar(value=self.cfg.scanner_enabled)
+        self.scanner_check = ttk.Checkbutton(
+            scanner_row,
+            text="Quét đa thị trường (Watchlist)",
+            variable=self.scanner_var,
+            command=self._sync_skill_fields,
+        )
+        self.scanner_check.pack(side="left", padx=(0, 12))
+        self.scanner_stop_on_buy_var = tk.BooleanVar(value=self.cfg.scanner_stop_on_buy)
+        self.scanner_stop_on_buy_check = ttk.Checkbutton(
+            scanner_row,
+            text="Dừng quét khi đã mua 1 đồng",
+            variable=self.scanner_stop_on_buy_var,
+        )
+        self.scanner_stop_on_buy_check.pack(side="left")
+
+        ttk.Label(f, text="Watchlist").grid(row=8, column=0, sticky="w", pady=3, padx=(0, 8))
+        self.vars["WATCHLIST"] = tk.StringVar(value=self.cfg.watchlist)
+        self.entries["WATCHLIST"] = ttk.Entry(f, textvariable=self.vars["WATCHLIST"], width=28)
+        self.entries["WATCHLIST"].grid(row=8, column=1, columnspan=2, sticky="ew", pady=3)
+
         fields = [
             ("SYMBOL", "Cặp giao dịch", str(self.cfg.symbol)),
             (
@@ -336,7 +362,7 @@ class BotDashboard(tk.Tk):
             ("CALLBACK_PCT", "Độ hồi bán Trailing (%)", str(self.cfg.callback_pct)),
             ("POLL_INTERVAL_SEC", "Chu kỳ kiểm tra giá (giây)", str(self.cfg.poll_interval_sec)),
         ]
-        for i, (key, label, val) in enumerate(fields, start=7):
+        for i, (key, label, val) in enumerate(fields, start=9):
             ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=3, padx=(0, 8))
             var = tk.StringVar(value=val)
             self.vars[key] = var
@@ -346,7 +372,7 @@ class BotDashboard(tk.Tk):
 
         self._sync_skill_fields()
 
-        next_row = len(fields) + 7
+        next_row = len(fields) + 9
         btn_frame = ttk.Frame(f)
         btn_frame.grid(row=next_row, column=0, columnspan=3, sticky="w", pady=10)
         self.btn_start = ttk.Button(btn_frame, text="▶ Chạy Skill", command=self._start_skill)
@@ -364,11 +390,20 @@ class BotDashboard(tk.Tk):
     def _selected_skill_id(self) -> str:
         return SKILL_LABEL_TO_ID.get(self.skill_var.get(), DEFAULT_ACTIVE_SKILL)
 
+    def _get_bool_var(self, attr_name: str, default: bool = False) -> bool:
+        var = getattr(self, attr_name, None)
+        if var is None:
+            return default
+        val = var.get()
+        return val if isinstance(val, bool) else default
+
     def _sync_skill_fields(self) -> None:
         skill_id = self._selected_skill_id()
         is_partial = skill_id == "partial_tp_trailing"
         dca_on = self.dca_var.get()
-        trend_active = dca_on and self.trend_var.get()
+        scanner_on = BotDashboard._get_bool_var(self, "scanner_var", False)
+        scanner_active = dca_on and scanner_on
+        trend_active = dca_on and (self.trend_var.get() or scanner_on)
 
         self.entries["PARTIAL_PCT"].configure(state="normal" if is_partial else "disabled")
         self.entries["SL_STEPS"].configure(state="disabled" if is_partial else "normal")
@@ -393,6 +428,17 @@ class BotDashboard(tk.Tk):
             "TREND_VOL_RATIO",
         ):
             self.entries[key].configure(state=trend_state)
+
+        scanner_check = getattr(self, "scanner_check", None)
+        if scanner_check is not None:
+            scanner_check.configure(state="normal" if dca_on else "disabled")
+        scanner_stop_check = getattr(self, "scanner_stop_on_buy_check", None)
+        if scanner_stop_check is not None:
+            scanner_stop_check.configure(state="normal" if scanner_active else "disabled")
+        if "WATCHLIST" in self.entries:
+            self.entries["WATCHLIST"].configure(state="normal" if scanner_active else "disabled")
+        if "SYMBOL" in self.entries:
+            self.entries["SYMBOL"].configure(state="disabled" if scanner_active else "normal")
 
     def _build_webhook_tab(self) -> None:
         f = self.tab_webhook
@@ -510,7 +556,13 @@ class BotDashboard(tk.Tk):
             )
 
             trend_on = self.trend_var.get()
-            trend_active = dca_on and trend_on
+            scanner_on = BotDashboard._get_bool_var(self, "scanner_var", False)
+            scanner_stop_on_buy = BotDashboard._get_bool_var(self, "scanner_stop_on_buy_var", True)
+            watchlist_var = self.vars.get("WATCHLIST")
+            watchlist_raw = watchlist_var.get().strip() if watchlist_var is not None else DEFAULT_WATCHLIST
+            watchlist_val = watchlist_raw if (dca_on and scanner_on) else (watchlist_raw or DEFAULT_WATCHLIST)
+
+            trend_active = dca_on and (trend_on or scanner_on)
             tf_raw = self.vars["TREND_TIMEFRAME"].get().strip()
             trend_tf = tf_raw if (trend_active or tf_raw) else DEFAULT_TREND_TIMEFRAME
             htf_raw = self.vars["TREND_HTF_BAR"].get().strip()
@@ -565,6 +617,9 @@ class BotDashboard(tk.Tk):
                 trend_rsi_max=trend_rsi_max,
                 trend_htf_bar=htf_raw,
                 trend_vol_ratio=trend_vol_ratio,
+                scanner_enabled=scanner_on,
+                watchlist=watchlist_val,
+                scanner_stop_on_buy=scanner_stop_on_buy,
             )
         except ValueError:
             messagebox.showerror("Sai định dạng", "Vui lòng chỉ nhập số (dùng dấu chấm '.' cho thập phân).")
@@ -602,13 +657,17 @@ class BotDashboard(tk.Tk):
                 "TREND_RSI_MAX": f"{cfg.trend_rsi_max:g}",
                 "TREND_HTF_BAR": cfg.trend_htf_bar,
                 "TREND_VOL_RATIO": f"{cfg.trend_vol_ratio:g}",
+                "SCANNER_ENABLED": "1" if cfg.scanner_enabled else "0",
+                "WATCHLIST": cfg.watchlist,
+                "SCANNER_STOP_ON_BUY": "1" if cfg.scanner_stop_on_buy else "0",
             }
         )
         logging.info(
-            "Đã lưu thông số skill (%s, DCA=%s, Trend=%s) vào .env",
+            "Đã lưu thông số skill (%s, DCA=%s, Trend=%s, Scanner=%s) vào .env",
             cfg.active_skill,
             "BẬT" if cfg.dca_enabled else "TẮT",
             "BẬT" if cfg.trend_filter_enabled else "TẮT",
+            "BẬT" if cfg.scanner_enabled else "TẮT",
         )
 
     def _save_webhook(self) -> None:
@@ -701,9 +760,13 @@ class BotDashboard(tk.Tk):
         self.skill_combo.configure(state="disabled")
         self.dca_check.configure(state="disabled")
         self.trend_check.configure(state="disabled")
+        self.scanner_check.configure(state="disabled")
+        self.scanner_stop_on_buy_check.configure(state="disabled")
         self.trend_tf_combo.configure(state="disabled")
         self.trend_htf_combo.configure(state="disabled")
         for key in (
+            "SYMBOL",
+            "WATCHLIST",
             "TREND_EMA_FAST",
             "TREND_EMA_SLOW",
             "TREND_RSI_PERIOD",
@@ -724,32 +787,59 @@ class BotDashboard(tk.Tk):
 
     def _run_worker(self, cfg: Config) -> None:
         client = OKXClient(cfg.api_key, cfg.secret_key, cfg.passphrase, demo=cfg.demo)
-        feed = OKXPriceFeed(client, cfg.symbol, demo=cfg.demo)
-        skill_client: OKXClient = _FeedClientProxy(client, feed)  # type: ignore[assignment]
+        feed: OKXPriceFeed | None = None
         try:
-            if feed.start():
-                logging.info("⚡ Đã bật WebSocket ticker real-time cho %s (tự fallback REST khi mất kết nối).", cfg.symbol)
-            run_cfg = cfg
-            if cfg.dca_enabled:
-                preview_cfg = replace(cfg, entry_price=1.0, size_base=1.0)
-                self._build_skill(skill_client, preview_cfg).validate()
-                dca_skill = DCAEntrySkill(skill_client, cfg)
-                dca_skill.validate()
-                trend_skill: TrendFilterSkill | None = None
-                if cfg.trend_filter_enabled:
-                    trend_skill = TrendFilterSkill(skill_client, cfg)
-                    trend_skill.validate()
+            active_cfg = cfg
+            if active_cfg.dca_enabled and active_cfg.scanner_enabled:
+                preview_cfg = replace(active_cfg, entry_price=1.0, size_base=1.0)
+                self._build_skill(client, preview_cfg).validate()
+                DCAEntrySkill(client, active_cfg).validate()
+                scanner_skill = MarketScannerSkill(client, active_cfg)
+                scanner_skill.validate()
 
-                if trend_skill is not None:
-                    trend_res = trend_skill.run(stop_event=self._stop_event)
-                    logging.info(
-                        "Hoàn tất skill [%s] | trạng thái=%s | lượt=%d",
-                        trend_skill.name,
-                        trend_res.status,
-                        trend_res.ticks,
-                    )
-                    if self._stop_event.is_set() or trend_res.status != "passed":
-                        return
+                scan_res = scanner_skill.run(stop_event=self._stop_event)
+                logging.info(
+                    "Hoàn tất skill [%s] | trạng thái=%s | đồng=%s | lượt=%d",
+                    scanner_skill.name,
+                    scan_res.status,
+                    scan_res.symbol or "-",
+                    scan_res.ticks,
+                )
+                if self._stop_event.is_set() or scan_res.status != "matched" or not scan_res.symbol:
+                    return
+                active_cfg = replace(active_cfg, symbol=scan_res.symbol)
+
+            feed = OKXPriceFeed(client, active_cfg.symbol, demo=active_cfg.demo)
+            skill_client: OKXClient = _FeedClientProxy(client, feed)  # type: ignore[assignment]
+            if feed.start():
+                logging.info(
+                    "⚡ Đã bật WebSocket ticker real-time cho %s (tự fallback REST khi mất kết nối).",
+                    active_cfg.symbol,
+                )
+            run_cfg = active_cfg
+            if active_cfg.dca_enabled:
+                if not active_cfg.scanner_enabled:
+                    preview_cfg = replace(active_cfg, entry_price=1.0, size_base=1.0)
+                    self._build_skill(skill_client, preview_cfg).validate()
+                    dca_skill = DCAEntrySkill(skill_client, active_cfg)
+                    dca_skill.validate()
+                    trend_skill: TrendFilterSkill | None = None
+                    if active_cfg.trend_filter_enabled:
+                        trend_skill = TrendFilterSkill(skill_client, active_cfg)
+                        trend_skill.validate()
+
+                    if trend_skill is not None:
+                        trend_res = trend_skill.run(stop_event=self._stop_event)
+                        logging.info(
+                            "Hoàn tất skill [%s] | trạng thái=%s | lượt=%d",
+                            trend_skill.name,
+                            trend_res.status,
+                            trend_res.ticks,
+                        )
+                        if self._stop_event.is_set() or trend_res.status != "passed":
+                            return
+                else:
+                    dca_skill = DCAEntrySkill(skill_client, active_cfg)
 
                 dca_res = dca_skill.run(stop_event=self._stop_event)
                 logging.info(
@@ -767,23 +857,24 @@ class BotDashboard(tk.Tk):
                     logging.warning(
                         "⚠️ [%s] DCA gặp lỗi giữa chừng (đã mua %d/%d nhịp). "
                         "Vẫn bàn giao phần đã mua (tổng coin=%s, giá TB=%s) sang [%s] để đặt SL bảo vệ vốn!",
-                        cfg.symbol,
+                        active_cfg.symbol,
                         dca_res.filled_orders,
                         dca_res.total_orders,
                         dca_res.total_base_size,
                         dca_res.avg_entry_price,
-                        cfg.active_skill,
+                        active_cfg.active_skill,
                     )
                 elif dca_res.status != "completed":
                     return
                 run_cfg = replace(
-                    cfg,
+                    active_cfg,
                     entry_price=dca_res.avg_entry_price,
                     size_base=dca_res.total_base_size,
                 )
                 logging.info(
-                    "Bàn giao DCA → [%s] | entry_price=%s | size_base=%s",
+                    "Bàn giao DCA → [%s] | symbol=%s | entry_price=%s | size_base=%s",
                     run_cfg.active_skill,
+                    run_cfg.symbol,
                     run_cfg.entry_price,
                     run_cfg.size_base,
                 )
@@ -791,12 +882,13 @@ class BotDashboard(tk.Tk):
             result = skill.run(stop_event=self._stop_event)
             logging.info("Hoàn tất skill [%s] | trạng thái=%s", skill.name, result)
         except Exception as exc:
-            err_msg = f"🚨 [{cfg.symbol}] Lỗi khi chạy skill ({cfg.active_skill}): {exc}"
+            err_msg = f"🚨 [{active_cfg.symbol}] Lỗi khi chạy skill ({active_cfg.active_skill}): {exc}"
             logging.error(err_msg)
-            notify(cfg.discord_webhook_url, err_msg, bell_enabled=cfg.bell_enabled)
+            notify(active_cfg.discord_webhook_url, err_msg, bell_enabled=active_cfg.bell_enabled)
         finally:
             try:
-                feed.stop()
+                if feed is not None:
+                    feed.stop()
             finally:
                 client.close()
             if not self._closing:

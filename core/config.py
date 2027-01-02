@@ -17,6 +17,7 @@ DEFAULT_TREND_RSI_MIN = 35.0
 DEFAULT_TREND_RSI_MAX = 68.0
 DEFAULT_TREND_HTF_BAR = "1H"
 DEFAULT_TREND_VOL_RATIO = 0.8
+DEFAULT_WATCHLIST = "BTC-USDT,ETH-USDT,SOL-USDT"
 
 
 def _load_dotenv(env_path: Path, override: bool = False) -> None:
@@ -64,6 +65,9 @@ class Config:
     trend_rsi_max: float = DEFAULT_TREND_RSI_MAX
     trend_htf_bar: str = DEFAULT_TREND_HTF_BAR
     trend_vol_ratio: float = DEFAULT_TREND_VOL_RATIO
+    scanner_enabled: bool = False
+    watchlist: str = DEFAULT_WATCHLIST
+    scanner_stop_on_buy: bool = True
 
 
 def load_config(env_file: str | Path | None = None, override: bool = False) -> Config:
@@ -103,4 +107,7 @@ def load_config(env_file: str | Path | None = None, override: bool = False) -> C
         trend_vol_ratio=float(
             os.environ.get("TREND_VOL_RATIO", str(DEFAULT_TREND_VOL_RATIO)) or str(DEFAULT_TREND_VOL_RATIO)
         ),
+        scanner_enabled=os.environ.get("SCANNER_ENABLED", "0") == "1",
+        watchlist=os.environ.get("WATCHLIST", DEFAULT_WATCHLIST).strip() or DEFAULT_WATCHLIST,
+        scanner_stop_on_buy=os.environ.get("SCANNER_STOP_ON_BUY", "1") == "1",
     )
