@@ -1,4 +1,5 @@
 import logging
+import re
 import threading
 from dataclasses import dataclass, replace
 
@@ -14,6 +15,7 @@ from skills.trend_filter import (
 )
 
 log = logging.getLogger(__name__)
+_SYMBOL_RE = re.compile(r"^[A-Z0-9]+-[A-Z0-9]+$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,7 +27,7 @@ class ScanResult:
 
 
 def parse_watchlist(raw: str) -> list[str]:
-    """Parse a comma-separated watchlist into unique uppercase symbols."""
+    """Parse a comma-separated watchlist into unique uppercase BASE-QUOTE symbols."""
     if not isinstance(raw, str):
         raise ValueError(f"WATCHLIST không được để trống (vd: {DEFAULT_WATCHLIST})")
 
@@ -33,7 +35,11 @@ def parse_watchlist(raw: str) -> list[str]:
     seen: set[str] = set()
     for part in raw.split(","):
         sym = part.strip().upper()
-        if sym and sym not in seen:
+        if not sym:
+            continue
+        if not _SYMBOL_RE.fullmatch(sym):
+            raise ValueError(f"Mã coin không hợp lệ trong WATCHLIST: '{sym}' (cần dạng BASE-QUOTE, vd BTC-USDT)")
+        if sym not in seen:
             seen.add(sym)
             symbols.append(sym)
 
