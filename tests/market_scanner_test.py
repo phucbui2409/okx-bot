@@ -695,6 +695,60 @@ class TestMarketScannerSkill(unittest.TestCase):
         self.assertTrue(math.isfinite(score2))
         self.assertGreater(score2, 0.0)
 
+    @patch("skills.market_scanner.notify")
+    def test_skip_candle_ts_skips_same_candle_traded_symbol_and_allows_other_or_next_candle(
+        self, mock_notify: MagicMock
+    ) -> None:
+        up_strong = self._scaled_uptrend_closes(2.0)
+        up_med = self._scaled_uptrend_closes(1.0)
+        ts1 = 1_700_000_000_000
+        ts2 = ts1 + 900_000
+
+        def _pack(closes: list[float], last_ts: int, last_vol: float) -> list[tuple[int, float, float]]:
+            n = len(closes)
+            vols = [100.0] * (n - 1) + [last_vol]
+            return [(last_ts - (n - 1 - i) * 900_000, c, v) for i, (c, v) in enumerate(zip(closes, vols))]
+
+        # 1) BTC-USDT điểm cao nhất nhưng vẫn đang ở nến ts1 vừa giao dịch -> bỏ qua BTC-USDT, chọn ETH-USDT
+        class _ClientOtherSymbol:
+            def get_candles_with_volume(
+                self, inst_id: str, bar: str = "15m", limit: int = 100, closed_only: bool = True
+            ):
+                if inst_id == "BTC-USDT":
+                    return _pack(up_strong, ts1, 250.0)
+                return _pack(up_med, ts1, 150.0)
+
+        res_other = MarketScannerSkill(
+            _ClientOtherSymbol(),
+            _make_cfg(watchlist="BTC-USDT,ETH-USDT", trend_vol_ratio=0.8),
+        ).run(max_ticks=1, skip_candle_ts={"BTC-USDT": ts1})
+        self.assertEqual(res_other.status, "matched")
+        self.assertEqual(res_other.symbol, "ETH-USDT")
+        self.assertEqual(res_other.bar_ts, ts1)
+
+        # 2) Chỉ có BTC-USDT đạt tín hiệu: lượt 1 vẫn ở ts1 -> bỏ qua; lượt 2 sang ts2 -> chọn BTC-USDT
+        mock_notify.reset_mock()
+        btc_calls = {"n": 0}
+
+        class _ClientWaitNewCandle:
+            def get_candles_with_volume(
+                self, inst_id: str, bar: str = "15m", limit: int = 100, closed_only: bool = True
+            ):
+                if inst_id == "BTC-USDT":
+                    btc_calls["n"] += 1
+                    ts = ts1 if btc_calls["n"] == 1 else ts2
+                    return _pack(up_strong, ts, 220.0)
+                return _pack(_downtrend_closes(), ts1, 100.0)
+
+        res_next = MarketScannerSkill(
+            _ClientWaitNewCandle(),
+            _make_cfg(watchlist="BTC-USDT,ETH-USDT", trend_vol_ratio=0.8),
+        ).run(max_ticks=3, skip_candle_ts={"BTC-USDT": ts1})
+        self.assertEqual(res_next.status, "matched")
+        self.assertEqual(res_next.symbol, "BTC-USDT")
+        self.assertEqual(res_next.ticks, 2)
+        self.assertEqual(res_next.bar_ts, ts2)
+
 
 if __name__ == "__main__":
     unittest.main()

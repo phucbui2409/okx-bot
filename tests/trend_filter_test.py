@@ -449,6 +449,34 @@ class TestTrendFilterSkill(unittest.TestCase):
         self.assertIn("(lượt 6)", wait_logs[2])
         mock_notify.assert_not_called()
 
+    @patch("skills.trend_filter.notify")
+    def test_skip_candle_ts_blocks_same_candle_reentry_until_new_closed_candle(
+        self, mock_notify: MagicMock
+    ) -> None:
+        up = _uptrend_moderate_rsi_closes()
+        ts1 = 1_700_000_000_000
+        ts2 = ts1 + 900_000
+
+        def _pack(series: list[float], last_ts: int) -> list[tuple[int, float, float]]:
+            n = len(series)
+            return [(last_ts - (n - 1 - i) * 900_000, c, 120.0) for i, c in enumerate(series)]
+
+        client = MagicMock()
+        # Lượt 1-2: cùng cây nến ts1 đã giao dịch -> phải bỏ qua; Lượt 3: sang cây nến mới ts2 -> pass
+        client.get_candles_with_volume.side_effect = [
+            _pack(up, ts1),
+            _pack(up, ts1),
+            _pack(up, ts2),
+        ]
+
+        cfg = _make_cfg(trend_htf_bar="", trend_vol_ratio=0.8)
+        res = TrendFilterSkill(client, cfg).run(max_ticks=5, skip_candle_ts=ts1)
+
+        self.assertEqual(res.status, "passed")
+        self.assertEqual(res.ticks, 3)
+        self.assertEqual(res.bar_ts, ts2)
+        mock_notify.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

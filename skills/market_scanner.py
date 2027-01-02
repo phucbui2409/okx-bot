@@ -28,6 +28,7 @@ class ScanResult:
     snapshot: TrendSnapshot | None = None
     ticks: int = 0
     score: float | None = None
+    bar_ts: int | None = None
 
 
 def score_candidate(snap: TrendSnapshot, closes: Sequence[float]) -> float:
@@ -104,6 +105,7 @@ class MarketScannerSkill:
         self,
         max_ticks: int | None = None,
         stop_event: threading.Event | None = None,
+        skip_candle_ts: dict[str, int] | None = None,
     ) -> ScanResult:
         symbols = self.validate()
         cfg = self.cfg
@@ -113,6 +115,11 @@ class MarketScannerSkill:
         poll_sec = base_tf._poll_sleep_sec()
         htf_enabled = bool(cfg.trend_htf_bar)
         tf_helpers = {sym: TrendFilterSkill(self.client, replace(cfg, symbol=sym)) for sym in symbols}
+        skip_map: dict[str, int] = (
+            {k.strip().upper(): int(v) for k, v in skip_candle_ts.items() if v is not None}
+            if skip_candle_ts
+            else {}
+        )
 
         log.info(
             "Start %s | watchlist=%s bar=%s HTF=%s EMA(%d/%d) RSI(%d: %g..%g) Vol=%s stop_on_buy=%s poll=%ss",
@@ -141,7 +148,7 @@ class MarketScannerSkill:
                     return self._finish_stopped(ticks, last_symbol, last_snapshot)
 
                 ticks += 1
-                candidates: list[tuple[float, int, str, TrendSnapshot]] = []
+                candidates: list[tuple[float, int, str, TrendSnapshot, int | None]] = []
                 for idx, sym in enumerate(symbols):
                     if stop_event and stop_event.is_set():
                         return self._finish_stopped(ticks, last_symbol, last_snapshot)
@@ -166,6 +173,20 @@ class MarketScannerSkill:
                             len(closes),
                             min_candles,
                         )
+                        continue
+
+                    skip_ts = skip_map.get(sym)
+                    if skip_ts is not None and last_ts is not None and last_ts <= skip_ts:
+                        wait_key = (sym, last_ts, "same_candle")
+                        if last_wait_log_by_sym.get(sym) != wait_key:
+                            last_wait_log_by_sym[sym] = wait_key
+                            log.info(
+                                "Quét [%s %s] (lượt %d) | bỏ qua trùng cây nến vừa giao dịch (ts=%d), chờ nến mới",
+                                sym,
+                                cfg.trend_timeframe,
+                                ticks,
+                                last_ts,
+                            )
                         continue
 
                     htf_closes: list[float] | None = None
@@ -208,7 +229,7 @@ class MarketScannerSkill:
 
                     if snap.passed:
                         score = score_candidate(snap, closes)
-                        candidates.append((score, idx, sym, snap))
+                        candidates.append((score, idx, sym, snap, last_ts))
                         continue
 
                     wait_key = (sym, last_ts, snap.reason) if last_ts is not None else None
@@ -245,10 +266,10 @@ class MarketScannerSkill:
 
                 if candidates:
                     candidates.sort(key=lambda item: (-item[0], item[1]))
-                    best_score, _, best_sym, best_snap = candidates[0]
+                    best_score, _, best_sym, best_snap, best_ts = candidates[0]
                     if len(candidates) > 1:
                         ranking_summary = ", ".join(
-                            f"{cand_sym}={cand_score:.2f}" for cand_score, _, cand_sym, _ in candidates
+                            f"{cand_sym}={cand_score:.2f}" for cand_score, _, cand_sym, _, _ in candidates
                         )
                         log.info("Scanner candidates ranked | %s -> selected %s", ranking_summary, best_sym)
 
@@ -291,6 +312,7 @@ class MarketScannerSkill:
                         snapshot=best_snap,
                         ticks=ticks,
                         score=best_score,
+                        bar_ts=best_ts,
                     )
 
                 if poll_sec > 0 and (max_ticks is None or ticks < max_ticks):

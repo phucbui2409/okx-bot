@@ -1296,9 +1296,11 @@ class TestCommonConfigAndGui(unittest.TestCase):
                 mock_feed_cls.return_value.stop.assert_called_once()
                 mock_client_cls.return_value.close.assert_called_once()
 
-        # 2) Các trạng thái dừng / lỗi / mơ hồ -> không auto-loop
+        # 2) Các trạng thái dừng / lỗi / mơ hồ (kể cả sl_canceled / sl_order_failed) -> không auto-loop
         for bad_exit in (
             "stopped",
+            "sl_canceled",
+            "sl_order_failed",
             "sl_cancel_failed",
             "trailing_failed",
             "trailing_canceled",
@@ -1333,8 +1335,8 @@ class TestCommonConfigAndGui(unittest.TestCase):
                 mock_feed_cls.return_value.stop.assert_called_once()
                 mock_client_cls.return_value.close.assert_called_once()
 
-        # 3) dca_res.status == "buy_failed" (0 fills) hoặc "sl_cancel_failed" -> không auto-loop
-        for bad_dca in ("buy_failed", "sl_cancel_failed"):
+        # 3) dca_res.status == "buy_failed" (0 fills), "sl_cancel_failed", "sl_canceled", "sl_order_failed" -> không auto-loop
+        for bad_dca in ("buy_failed", "sl_cancel_failed", "sl_canceled", "sl_order_failed"):
             with self.subTest(bad_dca=bad_dca):
                 mock_client_cls.reset_mock()
                 mock_feed_cls.reset_mock()
@@ -1392,6 +1394,185 @@ class TestCommonConfigAndGui(unittest.TestCase):
         mock_step_cls.return_value.run.assert_called_once()
         mock_feed_cls.return_value.stop.assert_called_once()
         mock_client_cls.return_value.close.assert_called_once()
+
+    @patch("gui.StepTrailingSkill")
+    @patch("gui.TrendFilterSkill")
+    @patch("gui.DCAEntrySkill")
+    @patch("gui.MarketScannerSkill")
+    @patch("gui.OKXPriceFeed")
+    @patch("gui.OKXClient")
+    def test_gui_worker_auto_loop_cooldown_skip_candle_ts_and_live_untick(
+        self,
+        mock_client_cls: MagicMock,
+        mock_feed_cls: MagicMock,
+        mock_scanner_cls: MagicMock,
+        mock_dca_cls: MagicMock,
+        mock_trend_cls: MagicMock,
+        mock_step_cls: MagicMock,
+    ) -> None:
+        mock_feed_cls.return_value.start.return_value = False
+        mock_scanner_cls.return_value.name = "market_scanner"
+        mock_trend_cls.return_value.name = "trend_filter"
+        mock_dca_cls.return_value.name = "dca_entry"
+        mock_step_cls.return_value.name = "step_trailing"
+
+        # 1) Scanner + poll_interval_sec > 0 -> nghỉ cooldown 60s giữa chu kỳ và truyền skip_candle_ts sang chu kỳ 2
+        wait_calls: list[float] = []
+
+        class _TrackingStopEvent:
+            def __init__(self, stop_on_wait: bool = False) -> None:
+                self._flag = False
+                self._stop_on_wait = stop_on_wait
+
+            def is_set(self) -> bool:
+                return self._flag
+
+            def set(self) -> None:
+                self._flag = True
+
+            def wait(self, timeout: float | None = None) -> bool:
+                if timeout is not None:
+                    wait_calls.append(timeout)
+                if self._stop_on_wait:
+                    self._flag = True
+                    return True
+                return self._flag
+
+        ts1 = 1_700_000_000_000
+        ts2 = ts1 + 900_000
+        fake_dashboard = MagicMock()
+        fake_dashboard._closing = True
+        fake_dashboard._stop_event = _TrackingStopEvent(stop_on_wait=False)
+        fake_dashboard._build_skill = gui.BotDashboard._build_skill.__get__(fake_dashboard, gui.BotDashboard)
+
+        mock_scanner_cls.return_value.run.side_effect = [
+            ScanResult("matched", "BTC-USDT", TrendSnapshot(50000.0, 50100.0, 49900.0, 55.0, True, "OK"), ticks=1, bar_ts=ts1),
+            ScanResult("matched", "ETH-USDT", TrendSnapshot(3000.0, 3010.0, 2990.0, 56.0, True, "OK"), ticks=1, bar_ts=ts2),
+        ]
+        mock_dca_cls.return_value.run.return_value = DCAResult("completed", 2, 2, 1000.0, 0.02, 50000.0)
+        mock_step_cls.return_value.run.side_effect = ["trailing_filled", "sl_filled"]
+
+        cfg_scanner = self._make_trailing_cfg(
+            entry_price=0.0,
+            size_base=0.0,
+            poll_interval_sec=1.0,
+            dca_enabled=True,
+            dca_total_usdt=1000.0,
+            scanner_enabled=True,
+            auto_loop=True,
+        )
+        gui.BotDashboard._run_worker(fake_dashboard, cfg_scanner, max_cycles=2)
+
+        self.assertEqual(wait_calls, [gui.AUTO_LOOP_COOLDOWN_SEC])
+        self.assertEqual(mock_scanner_cls.return_value.run.call_count, 2)
+        first_call_kwargs = mock_scanner_cls.return_value.run.call_args_list[0].kwargs
+        second_call_kwargs = mock_scanner_cls.return_value.run.call_args_list[1].kwargs
+        self.assertNotIn("skip_candle_ts", first_call_kwargs)
+        self.assertEqual(second_call_kwargs.get("skip_candle_ts"), {"BTC-USDT": ts1})
+
+        # 2) TrendFilter + poll_interval_sec > 0 -> truyền skip_candle_ts=ts1 sang chu kỳ 2;
+        #    nếu stop_event kích hoạt trong cooldown -> dừng ngay lập tức, không chạy chu kỳ 2
+        wait_calls.clear()
+        mock_trend_cls.return_value.run.reset_mock()
+        mock_step_cls.return_value.run.reset_mock()
+        fake_dash_stop = MagicMock()
+        fake_dash_stop._closing = True
+        fake_dash_stop._stop_event = _TrackingStopEvent(stop_on_wait=True)
+        fake_dash_stop._build_skill = gui.BotDashboard._build_skill.__get__(fake_dash_stop, gui.BotDashboard)
+        mock_trend_cls.return_value.run.return_value = TrendResult(
+            "passed", 1, TrendSnapshot(50000.0, 50100.0, 49900.0, 55.0, True, "OK"), bar_ts=ts1
+        )
+        mock_step_cls.return_value.run.side_effect = None
+        mock_step_cls.return_value.run.return_value = "sl_filled"
+
+        cfg_trend = self._make_trailing_cfg(
+            entry_price=0.0,
+            size_base=0.0,
+            poll_interval_sec=1.0,
+            dca_enabled=True,
+            dca_total_usdt=1000.0,
+            trend_filter_enabled=True,
+            scanner_enabled=False,
+            auto_loop=True,
+        )
+        gui.BotDashboard._run_worker(fake_dash_stop, cfg_trend, max_cycles=2)
+        self.assertEqual(wait_calls, [gui.AUTO_LOOP_COOLDOWN_SEC])
+        self.assertEqual(mock_trend_cls.return_value.run.call_count, 1)
+
+        # 3) TrendFilter chu kỳ 1 -> chu kỳ 2 truyền đúng skip_candle_ts=ts1
+        wait_calls.clear()
+        mock_trend_cls.return_value.run.reset_mock()
+        fake_dash_trend2 = MagicMock()
+        fake_dash_trend2._closing = True
+        fake_dash_trend2._stop_event = _TrackingStopEvent(stop_on_wait=False)
+        fake_dash_trend2._build_skill = gui.BotDashboard._build_skill.__get__(fake_dash_trend2, gui.BotDashboard)
+        mock_trend_cls.return_value.run.side_effect = [
+            TrendResult("passed", 1, TrendSnapshot(50000.0, 50100.0, 49900.0, 55.0, True, "OK"), bar_ts=ts1),
+            TrendResult("passed", 2, TrendSnapshot(50500.0, 50400.0, 50100.0, 56.0, True, "OK"), bar_ts=ts2),
+        ]
+        gui.BotDashboard._run_worker(fake_dash_trend2, cfg_trend, max_cycles=2)
+        self.assertEqual(wait_calls, [gui.AUTO_LOOP_COOLDOWN_SEC])
+        self.assertEqual(mock_trend_cls.return_value.run.call_count, 2)
+        self.assertNotIn("skip_candle_ts", mock_trend_cls.return_value.run.call_args_list[0].kwargs)
+        self.assertEqual(mock_trend_cls.return_value.run.call_args_list[1].kwargs.get("skip_candle_ts"), ts1)
+
+        # 4) Người dùng bỏ tick Auto-loop giữa chừng -> dừng êm sau chu kỳ 1, không cooldown và không chạy chu kỳ 2
+        wait_calls.clear()
+        mock_trend_cls.return_value.run.reset_mock()
+        mock_step_cls.return_value.run.reset_mock()
+        fake_dash_untick = MagicMock()
+        fake_dash_untick._closing = True
+        fake_dash_untick._stop_event = _TrackingStopEvent(stop_on_wait=False)
+        fake_dash_untick._auto_loop_live = True
+        fake_dash_untick._build_skill = gui.BotDashboard._build_skill.__get__(fake_dash_untick, gui.BotDashboard)
+        mock_trend_cls.return_value.run.side_effect = None
+        mock_trend_cls.return_value.run.return_value = TrendResult(
+            "passed", 1, TrendSnapshot(50000.0, 50100.0, 49900.0, 55.0, True, "OK"), bar_ts=ts1
+        )
+
+        def _untick_mid_cycle(**_kw) -> str:
+            fake_dash_untick._auto_loop_live = False
+            return "trailing_filled"
+
+        mock_step_cls.return_value.run.side_effect = _untick_mid_cycle
+        gui.BotDashboard._run_worker(fake_dash_untick, cfg_trend, max_cycles=2)
+        self.assertEqual(wait_calls, [])
+        self.assertEqual(mock_trend_cls.return_value.run.call_count, 1)
+        self.assertEqual(mock_step_cls.return_value.run.call_count, 1)
+
+    @patch("gui.threading.Thread")
+    def test_start_skill_keeps_auto_loop_checkbox_unlocked_when_dca_enabled(
+        self, mock_thread_cls: MagicMock
+    ) -> None:
+        fake_dash = MagicMock()
+        fake_dash._worker = None
+        fake_dash._stop_event = threading.Event()
+        fake_dash._parse_cfg.return_value = self._make_trailing_cfg(
+            entry_price=0.0,
+            size_base=0.0,
+            dca_enabled=True,
+            dca_total_usdt=1000.0,
+            auto_loop=True,
+        )
+        fake_dash.entries = {
+            k: MagicMock()
+            for k in (
+                "SYMBOL",
+                "WATCHLIST",
+                "TREND_EMA_FAST",
+                "TREND_EMA_SLOW",
+                "TREND_RSI_PERIOD",
+                "TREND_RSI_MIN",
+                "TREND_RSI_MAX",
+                "TREND_VOL_RATIO",
+            )
+        }
+
+        gui.BotDashboard._start_skill(fake_dash)
+
+        fake_dash.auto_loop_check.configure.assert_called_with(state="normal")
+        self.assertTrue(fake_dash._auto_loop_live)
+        mock_thread_cls.return_value.start.assert_called_once()
 
 
 if __name__ == "__main__":

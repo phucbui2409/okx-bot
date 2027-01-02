@@ -52,6 +52,7 @@ class TrendResult:
     status: str
     ticks: int
     snapshot: TrendSnapshot | None = None
+    bar_ts: int | None = None
 
 
 def calc_ema(closes: Sequence[float], period: int) -> float:
@@ -271,6 +272,7 @@ class TrendFilterSkill:
         self,
         max_ticks: int | None = None,
         stop_event: threading.Event | None = None,
+        skip_candle_ts: int | None = None,
     ) -> TrendResult:
         self.validate()
         cfg = self.cfg
@@ -319,6 +321,21 @@ class TrendFilterSkill:
                         len(closes),
                         min_candles,
                     )
+                    if poll_sec > 0 and (max_ticks is None or ticks < max_ticks):
+                        _wait(stop_event, poll_sec)
+                    continue
+
+                if skip_candle_ts is not None and last_ts is not None and last_ts <= skip_candle_ts:
+                    wait_key = (last_ts, "same_candle")
+                    if wait_key != last_wait_log_key:
+                        last_wait_log_key = wait_key
+                        log.info(
+                            "Chờ nến đóng mới [%s %s] (lượt %d) | bỏ qua tín hiệu trùng cây nến vừa giao dịch (ts=%d)",
+                            cfg.symbol,
+                            cfg.trend_timeframe,
+                            ticks,
+                            last_ts,
+                        )
                     if poll_sec > 0 and (max_ticks is None or ticks < max_ticks):
                         _wait(stop_event, poll_sec)
                     continue
@@ -386,7 +403,7 @@ class TrendFilterSkill:
                         f" Vol={snap.vol_ratio:.2f}x" if snap.vol_ratio is not None else "",
                     )
                     notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
-                    return TrendResult(status="passed", ticks=ticks, snapshot=snap)
+                    return TrendResult(status="passed", ticks=ticks, snapshot=snap, bar_ts=last_ts)
 
                 wait_key = (last_ts, snap.reason) if last_ts is not None else None
                 if wait_key is None or wait_key != last_wait_log_key:

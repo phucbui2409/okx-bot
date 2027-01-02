@@ -37,6 +37,7 @@ from skills.trend_filter import SUPPORTED_HTF_BARS, SUPPORTED_TIMEFRAMES, TrendF
 
 HTF_OPTIONS: tuple[str, ...] = ("", *SUPPORTED_HTF_BARS)
 AUTO_LOOP_TRIGGER_STATUSES: tuple[str, ...] = ("sl_filled", "trailing_filled")
+AUTO_LOOP_COOLDOWN_SEC: float = 60.0
 
 MAX_LOG_LINES = 500
 DEFAULT_LOG_PATH = DEFAULT_ENV_PATH.parent / "logs" / "bot.log"
@@ -154,6 +155,7 @@ class BotDashboard(tk.Tk):
         self.cfg = load_config(DEFAULT_ENV_PATH)
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
+        self._auto_loop_live: bool | None = None
 
         notebook = ttk.Notebook(self)
         notebook.pack(fill="both", expand=True, padx=10, pady=10)
@@ -252,6 +254,7 @@ class BotDashboard(tk.Tk):
             dca_row,
             text="Auto-loop: Tự động quét & chạy chu kỳ mới sau khi bán",
             variable=self.auto_loop_var,
+            command=self._on_auto_loop_toggle,
         )
         self.auto_loop_check.pack(side="left")
 
@@ -750,6 +753,54 @@ class BotDashboard(tk.Tk):
 
         threading.Thread(target=_do_send, daemon=True).start()
 
+    def _on_auto_loop_toggle(self) -> None:
+        enabled = bool(self.auto_loop_var.get())
+        self._auto_loop_live = enabled
+        if self._worker and self._worker.is_alive():
+            logging.info(
+                "🔄 Auto-loop đã được %s giữa chừng (sẽ %s sau chu kỳ hiện tại).",
+                "BẬT" if enabled else "TẮT",
+                "tiếp tục chu kỳ mới" if enabled else "dừng êm",
+            )
+
+    def _is_auto_loop_enabled(self, cfg: Config) -> bool:
+        live = getattr(self, "_auto_loop_live", None)
+        if isinstance(live, bool):
+            return live
+        var = getattr(self, "auto_loop_var", None)
+        if var is not None:
+            try:
+                val = var.get()
+                if isinstance(val, bool):
+                    return val
+            except Exception:
+                pass
+        return bool(cfg.auto_loop)
+
+    def _wait_auto_loop_cooldown(self, cfg: Config, cycle: int, symbol: str, status: str) -> bool:
+        cooldown = AUTO_LOOP_COOLDOWN_SEC if cfg.poll_interval_sec > 0 else 0.0
+        if cooldown > 0:
+            logging.info(
+                "🔄 Auto-loop: hoàn tất chu kỳ #%d (%s, %s) — nghỉ cooldown %.0fs trước chu kỳ quét/mua mới...",
+                cycle,
+                symbol,
+                status,
+                cooldown,
+            )
+            if self._stop_event.wait(cooldown):
+                return False
+            if not BotDashboard._is_auto_loop_enabled(self, cfg):
+                logging.info("⏹️ Auto-loop đã được tắt trong thời gian cooldown — dừng êm sau chu kỳ #%d.", cycle)
+                return False
+            return True
+        logging.info(
+            "🔄 Auto-loop: hoàn tất chu kỳ #%d (%s, %s) — bắt đầu chu kỳ quét/mua mới...",
+            cycle,
+            symbol,
+            status,
+        )
+        return True
+
     def _stop_skill(self) -> None:
         self._stop_event.set()
         self.btn_stop.configure(state="disabled")
@@ -774,13 +825,14 @@ class BotDashboard(tk.Tk):
 
         self._save_skill_cfg()
         self._stop_event.clear()
+        self._auto_loop_live = bool(cfg.auto_loop)
         self.btn_start.configure(state="disabled")
         self.btn_stop.configure(state="normal")
         self.skill_combo.configure(state="disabled")
         self.dca_check.configure(state="disabled")
         auto_loop_check = getattr(self, "auto_loop_check", None)
         if auto_loop_check is not None:
-            auto_loop_check.configure(state="disabled")
+            auto_loop_check.configure(state="normal" if cfg.dca_enabled else "disabled")
         self.trend_check.configure(state="disabled")
         self.scanner_check.configure(state="disabled")
         self.scanner_stop_on_buy_check.configure(state="disabled")
@@ -810,6 +862,9 @@ class BotDashboard(tk.Tk):
     def _run_worker(self, cfg: Config, max_cycles: int | None = None) -> None:
         client = OKXClient(cfg.api_key, cfg.secret_key, cfg.passphrase, demo=cfg.demo)
         active_cfg = cfg
+        last_traded_symbol: str | None = None
+        last_traded_bar_ts: int | None = None
+        traded_bar_ts: dict[str, int] = {}
         try:
             cycle = 0
             while max_cycles is None or cycle < max_cycles:
@@ -817,6 +872,7 @@ class BotDashboard(tk.Tk):
                     break
                 cycle += 1
                 active_cfg = cfg
+                cycle_bar_ts: int | None = None
                 feed: OKXPriceFeed | None = None
                 try:
                     if active_cfg.dca_enabled and active_cfg.scanner_enabled:
@@ -828,7 +884,13 @@ class BotDashboard(tk.Tk):
                         if cycle == 1:
                             scanner_skill.validate()
 
-                        scan_res = scanner_skill.run(stop_event=self._stop_event)
+                        if traded_bar_ts:
+                            scan_res = scanner_skill.run(
+                                stop_event=self._stop_event,
+                                skip_candle_ts=dict(traded_bar_ts),
+                            )
+                        else:
+                            scan_res = scanner_skill.run(stop_event=self._stop_event)
                         logging.info(
                             "Hoàn tất skill [%s] | trạng thái=%s | đồng=%s | lượt=%d",
                             scanner_skill.name,
@@ -839,6 +901,12 @@ class BotDashboard(tk.Tk):
                         if self._stop_event.is_set() or scan_res.status != "matched" or not scan_res.symbol:
                             break
                         active_cfg = replace(active_cfg, symbol=scan_res.symbol)
+                        raw_scan_ts = getattr(scan_res, "bar_ts", None)
+                        cycle_bar_ts = (
+                            raw_scan_ts
+                            if isinstance(raw_scan_ts, int) and not isinstance(raw_scan_ts, bool)
+                            else None
+                        )
 
                     feed = OKXPriceFeed(client, active_cfg.symbol, demo=active_cfg.demo)
                     skill_client: OKXClient = _FeedClientProxy(client, feed)  # type: ignore[assignment]
@@ -863,7 +931,16 @@ class BotDashboard(tk.Tk):
                                     trend_skill.validate()
 
                             if trend_skill is not None:
-                                trend_res = trend_skill.run(stop_event=self._stop_event)
+                                skip_ts = traded_bar_ts.get(active_cfg.symbol)
+                                if skip_ts is None and last_traded_symbol == active_cfg.symbol:
+                                    skip_ts = last_traded_bar_ts
+                                if skip_ts is not None:
+                                    trend_res = trend_skill.run(
+                                        stop_event=self._stop_event,
+                                        skip_candle_ts=skip_ts,
+                                    )
+                                else:
+                                    trend_res = trend_skill.run(stop_event=self._stop_event)
                                 logging.info(
                                     "Hoàn tất skill [%s] | trạng thái=%s | lượt=%d",
                                     trend_skill.name,
@@ -872,6 +949,12 @@ class BotDashboard(tk.Tk):
                                 )
                                 if self._stop_event.is_set() or trend_res.status != "passed":
                                     break
+                                raw_trend_ts = getattr(trend_res, "bar_ts", None)
+                                cycle_bar_ts = (
+                                    raw_trend_ts
+                                    if isinstance(raw_trend_ts, int) and not isinstance(raw_trend_ts, bool)
+                                    else None
+                                )
                         else:
                             dca_skill = DCAEntrySkill(skill_client, active_cfg)
 
@@ -888,13 +971,17 @@ class BotDashboard(tk.Tk):
                         if self._stop_event.is_set():
                             break
                         if dca_res.status == "sl_filled":
-                            if cfg.auto_loop:
-                                logging.info(
-                                    "🔄 Auto-loop: hoàn tất chu kỳ #%d (%s, %s) — bắt đầu chu kỳ quét/mua mới...",
-                                    cycle,
-                                    active_cfg.symbol,
-                                    dca_res.status,
-                                )
+                            if BotDashboard._is_auto_loop_enabled(self, cfg):
+                                last_traded_symbol = active_cfg.symbol
+                                last_traded_bar_ts = cycle_bar_ts
+                                if cycle_bar_ts is not None:
+                                    traded_bar_ts[active_cfg.symbol] = cycle_bar_ts
+                                if max_cycles is not None and cycle >= max_cycles:
+                                    break
+                                if not BotDashboard._wait_auto_loop_cooldown(
+                                    self, cfg, cycle, active_cfg.symbol, dca_res.status
+                                ):
+                                    break
                                 continue
                             logging.info(
                                 "⏹️ Auto-loop đang TẮT — dừng sau khi bán (%s), chờ chạy lại thủ công.",
@@ -932,15 +1019,18 @@ class BotDashboard(tk.Tk):
 
                     if self._stop_event.is_set():
                         break
-                    if cfg.auto_loop and cfg.dca_enabled and result in AUTO_LOOP_TRIGGER_STATUSES:
-                        logging.info(
-                            "🔄 Auto-loop: hoàn tất chu kỳ #%d (%s, %s) — bắt đầu chu kỳ quét/mua mới...",
-                            cycle,
-                            active_cfg.symbol,
-                            result,
-                        )
+                    auto_loop_now = BotDashboard._is_auto_loop_enabled(self, cfg)
+                    if auto_loop_now and cfg.dca_enabled and result in AUTO_LOOP_TRIGGER_STATUSES:
+                        last_traded_symbol = active_cfg.symbol
+                        last_traded_bar_ts = cycle_bar_ts
+                        if cycle_bar_ts is not None:
+                            traded_bar_ts[active_cfg.symbol] = cycle_bar_ts
+                        if max_cycles is not None and cycle >= max_cycles:
+                            break
+                        if not BotDashboard._wait_auto_loop_cooldown(self, cfg, cycle, active_cfg.symbol, result):
+                            break
                         continue
-                    if not cfg.auto_loop and cfg.dca_enabled and result in AUTO_LOOP_TRIGGER_STATUSES:
+                    if not auto_loop_now and cfg.dca_enabled and result in AUTO_LOOP_TRIGGER_STATUSES:
                         logging.info(
                             "⏹️ Auto-loop đang TẮT — dừng sau khi bán (%s), chờ chạy lại thủ công.",
                             result,
@@ -967,6 +1057,7 @@ class BotDashboard(tk.Tk):
                     pass
 
     def _reset_buttons(self) -> None:
+        self._auto_loop_live = None
         self.btn_start.configure(state="normal")
         self.btn_stop.configure(state="disabled")
         self.skill_combo.configure(state="readonly")
