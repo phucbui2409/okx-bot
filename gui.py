@@ -8,6 +8,7 @@ from tkinter import messagebox, scrolledtext, ttk
 
 from core.config import (
     DEFAULT_ACTIVE_SKILL,
+    DEFAULT_AUTO_LOOP,
     DEFAULT_DCA_DROP_PCT,
     DEFAULT_DCA_RATIOS,
     DEFAULT_ENV_PATH,
@@ -35,6 +36,7 @@ from skills.step_trailing import StepTrailingSkill
 from skills.trend_filter import SUPPORTED_HTF_BARS, SUPPORTED_TIMEFRAMES, TrendFilterSkill
 
 HTF_OPTIONS: tuple[str, ...] = ("", *SUPPORTED_HTF_BARS)
+AUTO_LOOP_TRIGGER_STATUSES: tuple[str, ...] = ("sl_filled", "trailing_filled")
 
 MAX_LOG_LINES = 500
 DEFAULT_LOG_PATH = DEFAULT_ENV_PATH.parent / "logs" / "bot.log"
@@ -235,14 +237,23 @@ class BotDashboard(tk.Tk):
             row=1, column=0, columnspan=3, sticky="w", pady=(0, 4)
         )
 
+        dca_row = ttk.Frame(f)
+        dca_row.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 4))
         self.dca_var = tk.BooleanVar(value=self.cfg.dca_enabled)
         self.dca_check = ttk.Checkbutton(
-            f,
+            dca_row,
             text="Bật mua chia vốn (DCA)",
             variable=self.dca_var,
             command=self._sync_skill_fields,
         )
-        self.dca_check.grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 4))
+        self.dca_check.pack(side="left", padx=(0, 12))
+        self.auto_loop_var = tk.BooleanVar(value=self.cfg.auto_loop)
+        self.auto_loop_check = ttk.Checkbutton(
+            dca_row,
+            text="Auto-loop: Tự động quét & chạy chu kỳ mới sau khi bán",
+            variable=self.auto_loop_var,
+        )
+        self.auto_loop_check.pack(side="left")
 
         self.trend_var = tk.BooleanVar(value=self.cfg.trend_filter_enabled)
         self.trend_check = ttk.Checkbutton(
@@ -415,6 +426,10 @@ class BotDashboard(tk.Tk):
         for key in ("ENTRY_PRICE", "SIZE_BASE"):
             self.entries[key].configure(state=manual_state)
 
+        auto_loop_check = getattr(self, "auto_loop_check", None)
+        if auto_loop_check is not None:
+            auto_loop_check.configure(state="normal" if dca_on else "disabled")
+
         self.trend_check.configure(state="normal" if dca_on else "disabled")
         self.trend_tf_combo.configure(state="readonly" if trend_active else "disabled")
         self.trend_htf_combo.configure(state="readonly" if trend_active else "disabled")
@@ -558,6 +573,7 @@ class BotDashboard(tk.Tk):
             trend_on = self.trend_var.get()
             scanner_on = BotDashboard._get_bool_var(self, "scanner_var", False)
             scanner_stop_on_buy = BotDashboard._get_bool_var(self, "scanner_stop_on_buy_var", True)
+            auto_loop = BotDashboard._get_bool_var(self, "auto_loop_var", DEFAULT_AUTO_LOOP)
             watchlist_var = self.vars.get("WATCHLIST")
             watchlist_raw = watchlist_var.get().strip() if watchlist_var is not None else DEFAULT_WATCHLIST
             watchlist_val = watchlist_raw if (dca_on and scanner_on) else (watchlist_raw or DEFAULT_WATCHLIST)
@@ -620,6 +636,7 @@ class BotDashboard(tk.Tk):
                 scanner_enabled=scanner_on,
                 watchlist=watchlist_val,
                 scanner_stop_on_buy=scanner_stop_on_buy,
+                auto_loop=auto_loop,
             )
         except ValueError:
             messagebox.showerror("Sai định dạng", "Vui lòng chỉ nhập số (dùng dấu chấm '.' cho thập phân).")
@@ -660,12 +677,14 @@ class BotDashboard(tk.Tk):
                 "SCANNER_ENABLED": "1" if cfg.scanner_enabled else "0",
                 "WATCHLIST": cfg.watchlist,
                 "SCANNER_STOP_ON_BUY": "1" if cfg.scanner_stop_on_buy else "0",
+                "AUTO_LOOP": "1" if cfg.auto_loop else "0",
             }
         )
         logging.info(
-            "Đã lưu thông số skill (%s, DCA=%s, Trend=%s, Scanner=%s) vào .env",
+            "Đã lưu thông số skill (%s, DCA=%s, Auto-loop=%s, Trend=%s, Scanner=%s) vào .env",
             cfg.active_skill,
             "BẬT" if cfg.dca_enabled else "TẮT",
+            "BẬT" if cfg.auto_loop else "TẮT",
             "BẬT" if cfg.trend_filter_enabled else "TẮT",
             "BẬT" if cfg.scanner_enabled else "TẮT",
         )
@@ -759,6 +778,9 @@ class BotDashboard(tk.Tk):
         self.btn_stop.configure(state="normal")
         self.skill_combo.configure(state="disabled")
         self.dca_check.configure(state="disabled")
+        auto_loop_check = getattr(self, "auto_loop_check", None)
+        if auto_loop_check is not None:
+            auto_loop_check.configure(state="disabled")
         self.trend_check.configure(state="disabled")
         self.scanner_check.configure(state="disabled")
         self.scanner_stop_on_buy_check.configure(state="disabled")
@@ -785,112 +807,159 @@ class BotDashboard(tk.Tk):
             return StepTrailingSkill(client, cfg)
         raise ValueError(f"Skill không hợp lệ: {cfg.active_skill}")
 
-    def _run_worker(self, cfg: Config) -> None:
+    def _run_worker(self, cfg: Config, max_cycles: int | None = None) -> None:
         client = OKXClient(cfg.api_key, cfg.secret_key, cfg.passphrase, demo=cfg.demo)
-        feed: OKXPriceFeed | None = None
+        active_cfg = cfg
         try:
-            active_cfg = cfg
-            if active_cfg.dca_enabled and active_cfg.scanner_enabled:
-                preview_cfg = replace(active_cfg, entry_price=1.0, size_base=1.0)
-                self._build_skill(client, preview_cfg).validate()
-                DCAEntrySkill(client, active_cfg).validate()
-                scanner_skill = MarketScannerSkill(client, active_cfg)
-                scanner_skill.validate()
-
-                scan_res = scanner_skill.run(stop_event=self._stop_event)
-                logging.info(
-                    "Hoàn tất skill [%s] | trạng thái=%s | đồng=%s | lượt=%d",
-                    scanner_skill.name,
-                    scan_res.status,
-                    scan_res.symbol or "-",
-                    scan_res.ticks,
-                )
-                if self._stop_event.is_set() or scan_res.status != "matched" or not scan_res.symbol:
-                    return
-                active_cfg = replace(active_cfg, symbol=scan_res.symbol)
-
-            feed = OKXPriceFeed(client, active_cfg.symbol, demo=active_cfg.demo)
-            skill_client: OKXClient = _FeedClientProxy(client, feed)  # type: ignore[assignment]
-            if feed.start():
-                logging.info(
-                    "⚡ Đã bật WebSocket ticker real-time cho %s (tự fallback REST khi mất kết nối).",
-                    active_cfg.symbol,
-                )
-            run_cfg = active_cfg
-            if active_cfg.dca_enabled:
-                if not active_cfg.scanner_enabled:
-                    preview_cfg = replace(active_cfg, entry_price=1.0, size_base=1.0)
-                    self._build_skill(skill_client, preview_cfg).validate()
-                    dca_skill = DCAEntrySkill(skill_client, active_cfg)
-                    dca_skill.validate()
-                    trend_skill: TrendFilterSkill | None = None
-                    if active_cfg.trend_filter_enabled:
-                        trend_skill = TrendFilterSkill(skill_client, active_cfg)
-                        trend_skill.validate()
-
-                    if trend_skill is not None:
-                        trend_res = trend_skill.run(stop_event=self._stop_event)
-                        logging.info(
-                            "Hoàn tất skill [%s] | trạng thái=%s | lượt=%d",
-                            trend_skill.name,
-                            trend_res.status,
-                            trend_res.ticks,
-                        )
-                        if self._stop_event.is_set() or trend_res.status != "passed":
-                            return
-                else:
-                    dca_skill = DCAEntrySkill(skill_client, active_cfg)
-
-                dca_res = dca_skill.run(stop_event=self._stop_event)
-                logging.info(
-                    "Hoàn tất skill [%s] | trạng thái=%s | đã mua=%d/%d | giá TB=%s | tổng coin=%s",
-                    dca_skill.name,
-                    dca_res.status,
-                    dca_res.filled_orders,
-                    dca_res.total_orders,
-                    dca_res.avg_entry_price,
-                    dca_res.total_base_size,
-                )
+            cycle = 0
+            while max_cycles is None or cycle < max_cycles:
                 if self._stop_event.is_set():
-                    return
-                if dca_res.status == "buy_failed" and dca_res.filled_orders > 0 and dca_res.total_base_size > 0:
-                    logging.warning(
-                        "⚠️ [%s] DCA gặp lỗi giữa chừng (đã mua %d/%d nhịp). "
-                        "Vẫn bàn giao phần đã mua (tổng coin=%s, giá TB=%s) sang [%s] để đặt SL bảo vệ vốn!",
-                        active_cfg.symbol,
-                        dca_res.filled_orders,
-                        dca_res.total_orders,
-                        dca_res.total_base_size,
-                        dca_res.avg_entry_price,
-                        active_cfg.active_skill,
-                    )
-                elif dca_res.status != "completed":
-                    return
-                run_cfg = replace(
-                    active_cfg,
-                    entry_price=dca_res.avg_entry_price,
-                    size_base=dca_res.total_base_size,
-                )
-                logging.info(
-                    "Bàn giao DCA → [%s] | symbol=%s | entry_price=%s | size_base=%s",
-                    run_cfg.active_skill,
-                    run_cfg.symbol,
-                    run_cfg.entry_price,
-                    run_cfg.size_base,
-                )
-            skill = self._build_skill(skill_client, run_cfg)
-            result = skill.run(stop_event=self._stop_event)
-            logging.info("Hoàn tất skill [%s] | trạng thái=%s", skill.name, result)
+                    break
+                cycle += 1
+                active_cfg = cfg
+                feed: OKXPriceFeed | None = None
+                try:
+                    if active_cfg.dca_enabled and active_cfg.scanner_enabled:
+                        if cycle == 1:
+                            preview_cfg = replace(active_cfg, entry_price=1.0, size_base=1.0)
+                            self._build_skill(client, preview_cfg).validate()
+                            DCAEntrySkill(client, active_cfg).validate()
+                        scanner_skill = MarketScannerSkill(client, active_cfg)
+                        if cycle == 1:
+                            scanner_skill.validate()
+
+                        scan_res = scanner_skill.run(stop_event=self._stop_event)
+                        logging.info(
+                            "Hoàn tất skill [%s] | trạng thái=%s | đồng=%s | lượt=%d",
+                            scanner_skill.name,
+                            scan_res.status,
+                            scan_res.symbol or "-",
+                            scan_res.ticks,
+                        )
+                        if self._stop_event.is_set() or scan_res.status != "matched" or not scan_res.symbol:
+                            break
+                        active_cfg = replace(active_cfg, symbol=scan_res.symbol)
+
+                    feed = OKXPriceFeed(client, active_cfg.symbol, demo=active_cfg.demo)
+                    skill_client: OKXClient = _FeedClientProxy(client, feed)  # type: ignore[assignment]
+                    if feed.start():
+                        logging.info(
+                            "⚡ Đã bật WebSocket ticker real-time cho %s (tự fallback REST khi mất kết nối).",
+                            active_cfg.symbol,
+                        )
+                    run_cfg = active_cfg
+                    if active_cfg.dca_enabled:
+                        if not active_cfg.scanner_enabled:
+                            if cycle == 1:
+                                preview_cfg = replace(active_cfg, entry_price=1.0, size_base=1.0)
+                                self._build_skill(skill_client, preview_cfg).validate()
+                            dca_skill = DCAEntrySkill(skill_client, active_cfg)
+                            if cycle == 1:
+                                dca_skill.validate()
+                            trend_skill: TrendFilterSkill | None = None
+                            if active_cfg.trend_filter_enabled:
+                                trend_skill = TrendFilterSkill(skill_client, active_cfg)
+                                if cycle == 1:
+                                    trend_skill.validate()
+
+                            if trend_skill is not None:
+                                trend_res = trend_skill.run(stop_event=self._stop_event)
+                                logging.info(
+                                    "Hoàn tất skill [%s] | trạng thái=%s | lượt=%d",
+                                    trend_skill.name,
+                                    trend_res.status,
+                                    trend_res.ticks,
+                                )
+                                if self._stop_event.is_set() or trend_res.status != "passed":
+                                    break
+                        else:
+                            dca_skill = DCAEntrySkill(skill_client, active_cfg)
+
+                        dca_res = dca_skill.run(stop_event=self._stop_event)
+                        logging.info(
+                            "Hoàn tất skill [%s] | trạng thái=%s | đã mua=%d/%d | giá TB=%s | tổng coin=%s",
+                            dca_skill.name,
+                            dca_res.status,
+                            dca_res.filled_orders,
+                            dca_res.total_orders,
+                            dca_res.avg_entry_price,
+                            dca_res.total_base_size,
+                        )
+                        if self._stop_event.is_set():
+                            break
+                        if dca_res.status == "sl_filled":
+                            if cfg.auto_loop:
+                                logging.info(
+                                    "🔄 Auto-loop: hoàn tất chu kỳ #%d (%s, %s) — bắt đầu chu kỳ quét/mua mới...",
+                                    cycle,
+                                    active_cfg.symbol,
+                                    dca_res.status,
+                                )
+                                continue
+                            logging.info(
+                                "⏹️ Auto-loop đang TẮT — dừng sau khi bán (%s), chờ chạy lại thủ công.",
+                                dca_res.status,
+                            )
+                            break
+                        if dca_res.status == "buy_failed" and dca_res.filled_orders > 0 and dca_res.total_base_size > 0:
+                            logging.warning(
+                                "⚠️ [%s] DCA gặp lỗi giữa chừng (đã mua %d/%d nhịp). "
+                                "Vẫn bàn giao phần đã mua (tổng coin=%s, giá TB=%s) sang [%s] để đặt SL bảo vệ vốn!",
+                                active_cfg.symbol,
+                                dca_res.filled_orders,
+                                dca_res.total_orders,
+                                dca_res.total_base_size,
+                                dca_res.avg_entry_price,
+                                active_cfg.active_skill,
+                            )
+                        elif dca_res.status != "completed":
+                            break
+                        run_cfg = replace(
+                            active_cfg,
+                            entry_price=dca_res.avg_entry_price,
+                            size_base=dca_res.total_base_size,
+                        )
+                        logging.info(
+                            "Bàn giao DCA → [%s] | symbol=%s | entry_price=%s | size_base=%s",
+                            run_cfg.active_skill,
+                            run_cfg.symbol,
+                            run_cfg.entry_price,
+                            run_cfg.size_base,
+                        )
+                    skill = self._build_skill(skill_client, run_cfg)
+                    result = skill.run(stop_event=self._stop_event)
+                    logging.info("Hoàn tất skill [%s] | trạng thái=%s", skill.name, result)
+
+                    if self._stop_event.is_set():
+                        break
+                    if cfg.auto_loop and cfg.dca_enabled and result in AUTO_LOOP_TRIGGER_STATUSES:
+                        logging.info(
+                            "🔄 Auto-loop: hoàn tất chu kỳ #%d (%s, %s) — bắt đầu chu kỳ quét/mua mới...",
+                            cycle,
+                            active_cfg.symbol,
+                            result,
+                        )
+                        continue
+                    if not cfg.auto_loop and cfg.dca_enabled and result in AUTO_LOOP_TRIGGER_STATUSES:
+                        logging.info(
+                            "⏹️ Auto-loop đang TẮT — dừng sau khi bán (%s), chờ chạy lại thủ công.",
+                            result,
+                        )
+                    elif not cfg.dca_enabled and result in AUTO_LOOP_TRIGGER_STATUSES:
+                        logging.info(
+                            "⏹️ Đã bán xong (%s) ở chế độ không DCA — dừng và chờ chạy lại thủ công.",
+                            result,
+                        )
+                    break
+                finally:
+                    if feed is not None:
+                        feed.stop()
         except Exception as exc:
             err_msg = f"🚨 [{active_cfg.symbol}] Lỗi khi chạy skill ({active_cfg.active_skill}): {exc}"
             logging.error(err_msg)
             notify(active_cfg.discord_webhook_url, err_msg, bell_enabled=active_cfg.bell_enabled)
         finally:
-            try:
-                if feed is not None:
-                    feed.stop()
-            finally:
-                client.close()
+            client.close()
             if not self._closing:
                 try:
                     self.after(0, self._reset_buttons)

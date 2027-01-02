@@ -8,6 +8,7 @@ Bot giao dịch OKX **tối giản, ưu tiên tốc độ & hiệu suất** (ch�
   2. **`step_trailing` (Dời SL bậc thang — mặc định):** Đặt `SL` cố định ban đầu → tự động dời `SL` lên từng bậc theo `SL_STEPS` (mặc định `1.0:0.25,2.0:1.0,3.5:2.2`) để tránh bị rung nhẹ quét sớm; tùy chọn chuyển sang `Trailing Stop` khi đạt `+TRIGGER_PCT%` (mặc định `4.0%`, hoặc đặt `TRIGGER_PCT=0` để chỉ dời `SL` bậc thang thuần túy).
   3. **`dca_entry` (Mua chia vốn DCA — tùy chọn, dùng chung cho cả 2 skill trên):** Tích **`Bật mua chia vốn (DCA)`** để tự chia vốn `DCA_TOTAL_USDT` theo `DCA_RATIOS` (mặc định `50,50`) và mua Market từng nhịp khi giá giảm `DCA_DROP_PCT%` (mặc định `0.8%`), sau đó tự lấy kết quả khớp thực tế (`avgPx`, `accFillSz`, phí) để tính **giá mua trung bình thật** và **tổng số coin thực nhận** bàn giao trực tiếp sang skill bán đang chọn.
   4. **`trend_filter` (Lọc xu hướng EMA/RSI trước DCA — tùy chọn):** Khi bật cả DCA và **`Bật lọc xu hướng trước DCA (EMA/RSI)`**, bot tự theo dõi nến đã đóng trên OKX và chỉ bắt đầu mua DCA khi **EMA nhanh > EMA chậm** và **RSI** nằm trong vùng `[TREND_RSI_MIN, TREND_RSI_MAX]` (mặc định khung `15m`, `EMA 9/21`, `RSI14` trong `35..68`).
+  5. **`market_scanner` (Quét đa thị trường & chấm điểm đồng mạnh nhất — tùy chọn):** Khi bật **`Quét đa thị trường (Watchlist)`**, mỗi lượt quét bot kiểm tra toàn bộ `WATCHLIST`, chấm điểm các đồng đạt tín hiệu theo **`Volume ratio` + đà giá** (giá tăng gần đây & độ tách `EMA`) và tự động chọn đồng mạnh nhất để bàn giao sang DCA; kết hợp **`Auto-loop`** (`AUTO_LOOP=1`, mặc định bật) để tự động bắt đầu chu kỳ quét/mua mới sau khi bán xong (`sl_filled` / `trailing_filled`).
 
 ---
 
@@ -74,6 +75,8 @@ okx-bot/
 | :--- | :--- | :--- |
 | **Chọn Skill** | `ACTIVE_SKILL` | `step_trailing` (mặc định) hoặc `partial_tp_trailing` |
 | **Bật mua chia vốn (DCA)** | `DCA_ENABLED` | Tắt mặc định (`0`); bật (`1`) để chạy `dca_entry` mua chia vốn trước rồi tự bàn giao sang skill bán |
+| **Auto-loop sau khi bán** | `AUTO_LOOP` | Bật mặc định (`1`): tự động quét & chạy chu kỳ mới sau khi bán xong (`sl_filled` / `trailing_filled`); đặt `0` để dừng chờ chạy lại thủ công |
+| **Quét đa thị trường (Watchlist)** | `SCANNER_ENABLED`, `WATCHLIST` | Tắt mặc định (`0`); bật (`1`) cùng DCA để quét toàn bộ `WATCHLIST`, chấm điểm theo `Volume ratio` + đà giá và chọn đồng đạt tín hiệu mạnh nhất mỗi lượt |
 | **Bật lọc xu hướng trước DCA** | `TREND_FILTER_ENABLED` | Tắt mặc định (`0`); bật (`1`) cùng DCA để chờ **EMA nhanh > EMA chậm** & **RSI** vào vùng đẹp rồi mới mua |
 | **Khung nến / EMA Nhanh / Chậm** | `TREND_TIMEFRAME`, `TREND_EMA_FAST`, `TREND_EMA_SLOW` | *(Khi bật lọc xu hướng)* Khung nến (`5m/15m/30m/1H/4H`, mặc định `15m`) và chu kỳ EMA (mặc định **`9`** / **`21`**) |
 | **RSI (Chu kỳ / Min / Max)** | `TREND_RSI_PERIOD`, `TREND_RSI_MIN`, `TREND_RSI_MAX` | *(Khi bật lọc xu hướng)* Chu kỳ RSI Wilder & biên độ mục tiêu (mặc định **`14`**, **`35`**..**`68`**) |
