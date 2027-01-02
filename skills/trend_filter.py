@@ -144,13 +144,13 @@ def evaluate_trend(
             reasons.append(f"{htf_label} Close <= EMA{ema_slow_period}")
 
     vol_ratio: float | None = None
-    if vol_ratio_min > 0 and volumes is not None and len(volumes) > 0:
+    if volumes is not None and len(volumes) > 0:
         last_vol = float(volumes[-1])
         prev_vols = volumes[-vol_window - 1 : -1] if len(volumes) > 1 else volumes
         avg_vol = math.fsum(prev_vols) / len(prev_vols)
         if avg_vol > 0:
             vol_ratio = last_vol / avg_vol
-            if last_vol < vol_ratio_min * avg_vol:
+            if vol_ratio_min > 0 and last_vol < vol_ratio_min * avg_vol:
                 reasons.append(f"Vol {vol_ratio:.2f}x < {vol_ratio_min:g}x")
         elif last_vol == 0:
             vol_ratio = 0.0
