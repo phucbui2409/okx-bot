@@ -138,6 +138,30 @@ class TestTrendIndicators(unittest.TestCase):
         self.assertLessEqual(drop_snap.rsi, 68.0)
         self.assertEqual(drop_snap.reason, "Close <= EMA21")
 
+    def test_evaluate_trend_populates_vol_ratio_when_volumes_given_even_with_min_zero(self) -> None:
+        closes = _uptrend_moderate_rsi_closes()
+
+        # vol_ratio_min=0.0 nhưng có volumes -> vẫn tính vol_ratio và không chặn khi vol thấp
+        vols_high = [100.0] * (len(closes) - 1) + [250.0]
+        snap_high = evaluate_trend(closes, volumes=vols_high, vol_ratio_min=0.0)
+        self.assertTrue(snap_high.passed)
+        self.assertAlmostEqual(snap_high.vol_ratio, 2.5, places=6)
+
+        vols_low = [100.0] * (len(closes) - 1) + [30.0]
+        snap_low = evaluate_trend(closes, volumes=vols_low, vol_ratio_min=0.0)
+        self.assertTrue(snap_low.passed)
+        self.assertAlmostEqual(snap_low.vol_ratio, 0.3, places=6)
+
+        vols_zero = [0.0] * len(closes)
+        snap_zero = evaluate_trend(closes, volumes=vols_zero, vol_ratio_min=0.0)
+        self.assertTrue(snap_zero.passed)
+        self.assertEqual(snap_zero.vol_ratio, 0.0)
+
+        # volumes=None (client cũ chỉ có get_candles) -> vol_ratio vẫn là None
+        snap_none = evaluate_trend(closes, volumes=None, vol_ratio_min=0.8)
+        self.assertTrue(snap_none.passed)
+        self.assertIsNone(snap_none.vol_ratio)
+
 
 class TestTrendFilterSkill(unittest.TestCase):
     def test_validate_rejects_invalid_configs(self) -> None:

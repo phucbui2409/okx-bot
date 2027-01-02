@@ -1,3 +1,4 @@
+import math
 import os
 import tempfile
 import threading
@@ -8,8 +9,8 @@ from unittest.mock import MagicMock, patch
 from core.config import Config, load_config
 import gui
 from skills.dca_entry import DCAResult
-from skills.market_scanner import MarketScannerSkill, ScanResult, parse_watchlist
-from skills.trend_filter import TrendSnapshot
+from skills.market_scanner import MarketScannerSkill, ScanResult, parse_watchlist, score_candidate
+from skills.trend_filter import TrendSnapshot, evaluate_trend
 
 
 def _make_cfg(**overrides) -> Config:
@@ -159,11 +160,13 @@ class TestMarketScannerSkill(unittest.TestCase):
         self.assertIsNotNone(res.snapshot)
         assert res.snapshot is not None
         self.assertTrue(res.snapshot.passed)
-        # Quét tới ETH-USDT đạt tín hiệu là dừng ngay, KHÔNG gọi tới SOL-USDT
-        self.assertEqual(visited, ["BTC-USDT", "ETH-USDT"])
+        self.assertIsNotNone(res.score)
+        # R1: quét đủ cả vòng (gồm SOL-USDT) trước khi chọn đồng mạnh nhất ETH-USDT
+        self.assertEqual(visited, ["BTC-USDT", "ETH-USDT", "SOL-USDT"])
         mock_notify.assert_called_once()
         msg = mock_notify.call_args.args[1]
         self.assertIn("🔍 **[ETH-USDT]** 🟢 Đạt tín hiệu từ Watchlist! Dừng quét các đồng khác & bắt đầu DCA!", msg)
+        self.assertIn("| Điểm: **", msg)
 
         # Khi scanner_stop_on_buy=False vẫn trả về đồng pass nhưng thông báo không ghi dừng quét các đồng khác
         mock_notify.reset_mock()
@@ -174,6 +177,7 @@ class TestMarketScannerSkill(unittest.TestCase):
         ).run(max_ticks=2)
         self.assertEqual(res_keep.status, "matched")
         self.assertEqual(res_keep.symbol, "ETH-USDT")
+        self.assertEqual(visited, ["BTC-USDT", "ETH-USDT", "SOL-USDT"])
         msg_keep = mock_notify.call_args.args[1]
         self.assertIn("🔍 **[ETH-USDT]** 🟢 Đạt tín hiệu từ Watchlist! Bắt đầu DCA!", msg_keep)
         self.assertNotIn("Dừng quét các đồng khác", msg_keep)
@@ -198,7 +202,10 @@ class TestMarketScannerSkill(unittest.TestCase):
 
         self.assertEqual(res.status, "matched")
         self.assertEqual(res.symbol, "ETH-USDT")
-        self.assertEqual(visited, ["BTC-USDT:15m", "ETH-USDT:15m", "ETH-USDT:1H"])
+        self.assertEqual(
+            visited,
+            ["BTC-USDT:15m", "ETH-USDT:15m", "ETH-USDT:1H", "SOL-USDT:15m", "SOL-USDT:1H"],
+        )
         mock_notify.assert_called_once()
         self.assertIn("HTF(1H): **OK**", mock_notify.call_args.args[1])
 
@@ -332,7 +339,13 @@ class TestMarketScannerSkill(unittest.TestCase):
         mock_step_cls.return_value.name = "step_trailing"
         mock_step_cls.return_value.run.return_value = "trailing_filled"
 
-        cfg = _make_cfg(symbol="BTC-USDT", dca_enabled=True, scanner_enabled=True, trend_filter_enabled=True)
+        cfg = _make_cfg(
+            symbol="BTC-USDT",
+            dca_enabled=True,
+            scanner_enabled=True,
+            trend_filter_enabled=True,
+            auto_loop=False,
+        )
         gui.BotDashboard._run_worker(fake_dashboard, cfg)
 
         # Scanner chạy trước và bỏ qua TrendFilterSkill đơn lẻ
@@ -482,6 +495,205 @@ class TestMarketScannerSkill(unittest.TestCase):
         self.assertEqual(saved["SCANNER_ENABLED"], "1")
         self.assertEqual(saved["WATCHLIST"], "BTC-USDT,ETH-USDT,SOL-USDT")
         self.assertEqual(saved["SCANNER_STOP_ON_BUY"], "1")
+
+    @staticmethod
+    def _scaled_uptrend_closes(scale: float = 1.0) -> list[float]:
+        closes = [100.0]
+        pattern = [0.6 * scale, -0.35 * scale, 0.5 * scale, -0.25 * scale, 0.4 * scale, -0.3 * scale]
+        for i in range(60):
+            closes.append(round(closes[-1] + pattern[i % len(pattern)], 6))
+        return closes
+
+    @staticmethod
+    def _pack_candles(closes: list[float], last_vol: float, base_vol: float = 100.0) -> list[tuple[int, float, float]]:
+        base_ts = 1_700_000_000_000
+        vols = [base_vol] * (len(closes) - 1) + [last_vol]
+        return [(base_ts + i * 900_000, c, v) for i, (c, v) in enumerate(zip(closes, vols))]
+
+    @patch("skills.market_scanner.notify")
+    def test_selects_highest_scoring_candidate_regardless_of_watchlist_order(self, mock_notify: MagicMock) -> None:
+        weak_closes = self._scaled_uptrend_closes(0.4)
+        med_closes = self._scaled_uptrend_closes(1.0)
+        strong_closes = self._scaled_uptrend_closes(2.0)
+
+        data_by_sym = {
+            "WEAK-USDT": (weak_closes, 110.0),
+            "MED-USDT": (med_closes, 150.0),
+            "STRONG-USDT": (strong_closes, 260.0),
+        }
+        expected_scores = {
+            sym: score_candidate(
+                evaluate_trend(c, volumes=[100.0] * (len(c) - 1) + [lv], vol_ratio_min=0.8),
+                c,
+            )
+            for sym, (c, lv) in data_by_sym.items()
+        }
+        self.assertGreater(expected_scores["STRONG-USDT"], expected_scores["MED-USDT"])
+        self.assertGreater(expected_scores["MED-USDT"], expected_scores["WEAK-USDT"])
+
+        orderings = [
+            "STRONG-USDT,MED-USDT,WEAK-USDT",  # đầu danh sách
+            "WEAK-USDT,STRONG-USDT,MED-USDT",  # giữa danh sách
+            "WEAK-USDT,MED-USDT,STRONG-USDT",  # cuối danh sách
+        ]
+        for watchlist in orderings:
+            with self.subTest(watchlist=watchlist):
+                mock_notify.reset_mock()
+                visited: list[str] = []
+
+                class _Client:
+                    def get_candles_with_volume(
+                        self, inst_id: str, bar: str = "15m", limit: int = 100, closed_only: bool = True
+                    ):
+                        visited.append(inst_id)
+                        closes, lv = data_by_sym[inst_id]
+                        return TestMarketScannerSkill._pack_candles(closes, last_vol=lv)
+
+                with self.assertLogs("skills.market_scanner", level="INFO") as cm:
+                    res = MarketScannerSkill(
+                        _Client(),
+                        _make_cfg(watchlist=watchlist, trend_vol_ratio=0.8),
+                    ).run(max_ticks=1)
+
+                self.assertEqual(visited, watchlist.split(","))
+                self.assertEqual(res.status, "matched")
+                self.assertEqual(res.symbol, "STRONG-USDT")
+                self.assertAlmostEqual(res.score, expected_scores["STRONG-USDT"], places=6)
+                self.assertTrue(any("Scanner candidates ranked |" in line for line in cm.output))
+                mock_notify.assert_called_once()
+                self.assertIn("| Điểm: **", mock_notify.call_args.args[1])
+
+    @patch("skills.market_scanner.notify")
+    def test_both_vol_ratio_and_price_momentum_influence_selection(self, mock_notify: MagicMock) -> None:
+        same_closes = self._scaled_uptrend_closes(1.0)
+        fast_closes = self._scaled_uptrend_closes(2.0)
+
+        # 1) Momentum bằng nhau, Vol ratio cao hơn thắng (ngay cả khi trend_vol_ratio=0.0)
+        class _VolDiffClient:
+            def get_candles_with_volume(
+                self, inst_id: str, bar: str = "15m", limit: int = 100, closed_only: bool = True
+            ):
+                last_vol = 90.0 if inst_id == "AAA-USDT" else 280.0
+                return TestMarketScannerSkill._pack_candles(same_closes, last_vol=last_vol)
+
+        res_vol = MarketScannerSkill(
+            _VolDiffClient(),
+            _make_cfg(watchlist="AAA-USDT,BBB-USDT", trend_vol_ratio=0.0),
+        ).run(max_ticks=1)
+        self.assertEqual(res_vol.status, "matched")
+        self.assertEqual(res_vol.symbol, "BBB-USDT")
+        assert res_vol.snapshot is not None
+        self.assertAlmostEqual(res_vol.snapshot.vol_ratio, 2.8, places=6)
+
+        # 2) Vol ratio bằng nhau, momentum giá mạnh hơn thắng
+        mock_notify.reset_mock()
+
+        class _MomDiffClient:
+            def get_candles_with_volume(
+                self, inst_id: str, bar: str = "15m", limit: int = 100, closed_only: bool = True
+            ):
+                closes = same_closes if inst_id == "AAA-USDT" else fast_closes
+                return TestMarketScannerSkill._pack_candles(closes, last_vol=150.0)
+
+        res_mom = MarketScannerSkill(
+            _MomDiffClient(),
+            _make_cfg(watchlist="AAA-USDT,BBB-USDT", trend_vol_ratio=0.8),
+        ).run(max_ticks=1)
+        self.assertEqual(res_mom.status, "matched")
+        self.assertEqual(res_mom.symbol, "BBB-USDT")
+
+    @patch("skills.market_scanner.notify")
+    def test_tie_breaks_by_watchlist_order_on_equal_score(self, mock_notify: MagicMock) -> None:
+        closes = self._scaled_uptrend_closes(1.0)
+
+        class _TieClient:
+            def get_candles_with_volume(
+                self, inst_id: str, bar: str = "15m", limit: int = 100, closed_only: bool = True
+            ):
+                return TestMarketScannerSkill._pack_candles(closes, last_vol=150.0)
+
+        res_ab = MarketScannerSkill(
+            _TieClient(),
+            _make_cfg(watchlist="AAA-USDT,BBB-USDT", trend_vol_ratio=0.8),
+        ).run(max_ticks=1)
+        self.assertEqual(res_ab.status, "matched")
+        self.assertEqual(res_ab.symbol, "AAA-USDT")
+
+        mock_notify.reset_mock()
+        res_ba = MarketScannerSkill(
+            _TieClient(),
+            _make_cfg(watchlist="BBB-USDT,AAA-USDT", trend_vol_ratio=0.8),
+        ).run(max_ticks=1)
+        self.assertEqual(res_ba.status, "matched")
+        self.assertEqual(res_ba.symbol, "BBB-USDT")
+
+    @patch("skills.market_scanner.notify")
+    def test_legacy_get_candles_only_ranks_by_momentum_without_crashing(self, mock_notify: MagicMock) -> None:
+        weak_closes = self._scaled_uptrend_closes(0.4)
+        strong_closes = self._scaled_uptrend_closes(2.0)
+
+        class _LegacyClient:
+            def get_candles(self, inst_id: str, bar: str = "15m", limit: int = 100, closed_only: bool = True):
+                return list(weak_closes if inst_id == "AAA-USDT" else strong_closes)
+
+        res = MarketScannerSkill(
+            _LegacyClient(),
+            _make_cfg(watchlist="AAA-USDT,BBB-USDT", trend_vol_ratio=0.8),
+        ).run(max_ticks=1)
+        self.assertEqual(res.status, "matched")
+        self.assertEqual(res.symbol, "BBB-USDT")
+        assert res.snapshot is not None
+        self.assertIsNone(res.snapshot.vol_ratio)
+        self.assertAlmostEqual(res.score, score_candidate(res.snapshot, strong_closes), places=6)
+        mock_notify.assert_called_once()
+
+    @patch("skills.market_scanner.notify")
+    def test_stop_event_during_last_symbol_returns_stopped_and_score_candidate_handles_non_finite(
+        self, mock_notify: MagicMock
+    ) -> None:
+        ev = threading.Event()
+        ok_closes = self._scaled_uptrend_closes(1.0)
+
+        class _StopOnLastClient:
+            def get_candles(self, inst_id: str, bar: str = "15m", limit: int = 100, closed_only: bool = True):
+                if inst_id == "ETH-USDT":
+                    ev.set()
+                    return _downtrend_closes()
+                return ok_closes
+
+        res = MarketScannerSkill(
+            _StopOnLastClient(),
+            _make_cfg(watchlist="BTC-USDT,ETH-USDT"),
+        ).run(max_ticks=1, stop_event=ev)
+        self.assertEqual(res.status, "stopped")
+        mock_notify.assert_called_once()
+        self.assertIn("Đã dừng quét đa thị trường", mock_notify.call_args.args[1])
+
+        bad_snap = TrendSnapshot(
+            close=float("nan"),
+            ema_fast=float("inf"),
+            ema_slow=0.0,
+            rsi=50.0,
+            passed=True,
+            reason="OK",
+            vol_ratio=-1.5,
+        )
+        score = score_candidate(bad_snap, [100.0])
+        self.assertTrue(math.isfinite(score))
+        self.assertEqual(score, 0.0)
+
+        inf_vol_snap = TrendSnapshot(
+            close=105.0,
+            ema_fast=104.0,
+            ema_slow=102.0,
+            rsi=55.0,
+            passed=True,
+            reason="OK",
+            vol_ratio=float("inf"),
+        )
+        score2 = score_candidate(inf_vol_snap, [0.0, 105.0])
+        self.assertTrue(math.isfinite(score2))
+        self.assertGreater(score2, 0.0)
 
 
 if __name__ == "__main__":

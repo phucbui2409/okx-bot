@@ -17,6 +17,7 @@ from skills.common import (
     watch_trailing_and_notify,
 )
 from skills.dca_entry import DCAResult
+from skills.market_scanner import ScanResult
 from skills.partial_tp_trailing import PartialTPTrailingSkill
 from skills.step_trailing import StepTrailingSkill
 from skills.trend_filter import TrendResult, TrendSnapshot
@@ -259,6 +260,7 @@ class TestCommonConfigAndGui(unittest.TestCase):
             dca_total_usdt=1000.0,
             dca_ratios="50,50",
             dca_drop_pct=0.8,
+            auto_loop=False,
         )
 
         with self.assertLogs(level="WARNING") as logs:
@@ -316,6 +318,7 @@ class TestCommonConfigAndGui(unittest.TestCase):
             dca_total_usdt=1000.0,
             dca_ratios="50,50",
             dca_drop_pct=0.8,
+            auto_loop=False,
         )
 
         gui.BotDashboard._run_worker(fake_dashboard, cfg)
@@ -421,6 +424,7 @@ class TestCommonConfigAndGui(unittest.TestCase):
             dca_enabled=True,
             dca_total_usdt=1000.0,
             trend_filter_enabled=True,
+            auto_loop=False,
         )
         gui.BotDashboard._run_worker(fake_dashboard, cfg)
         self.assertEqual(call_order, ["trend", "dca", "exit"])
@@ -976,6 +980,418 @@ class TestCommonConfigAndGui(unittest.TestCase):
         saved_updates = mock_save_env.call_args.args[0]
         self.assertEqual(saved_updates["TREND_HTF_BAR"], "2H")
         self.assertEqual(saved_updates["TREND_VOL_RATIO"], "1.25")
+
+    def test_load_config_auto_loop_default_and_overrides(self) -> None:
+        saved = os.environ.pop("AUTO_LOOP", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                env_path = Path(tmp) / ".env"
+                env_path.write_text("SYMBOL=BTC-USDT\n", encoding="utf-8")
+                cfg_default = load_config(env_path, override=True)
+                self.assertTrue(cfg_default.auto_loop)
+
+                for raw_val, expected in (("0", False), (" 0 ", False), ("1", True), (" 1 ", True), ("false", False)):
+                    with self.subTest(raw_val=raw_val):
+                        env_path.write_text(f"AUTO_LOOP={raw_val}\n", encoding="utf-8")
+                        cfg = load_config(env_path, override=True)
+                        self.assertIs(cfg.auto_loop, expected)
+        finally:
+            if saved is None:
+                os.environ.pop("AUTO_LOOP", None)
+            else:
+                os.environ["AUTO_LOOP"] = saved
+
+    @patch("gui.save_env_values")
+    @patch("gui.load_config")
+    def test_gui_auto_loop_sync_parse_and_save(
+        self,
+        mock_load_config: MagicMock,
+        mock_save_env: MagicMock,
+    ) -> None:
+        mock_load_config.return_value = self._make_trailing_cfg()
+
+        class _Var:
+            def __init__(self, val) -> None:
+                self._val = val
+
+            def get(self):
+                return self._val
+
+        fake_dash = MagicMock()
+        fake_dash._selected_skill_id = gui.BotDashboard._selected_skill_id.__get__(fake_dash, gui.BotDashboard)
+        fake_dash._parse_cfg = gui.BotDashboard._parse_cfg.__get__(fake_dash, gui.BotDashboard)
+        fake_dash.skill_var = _Var(gui.SKILL_ID_TO_LABEL["step_trailing"])
+        fake_dash.demo_var = _Var(True)
+        fake_dash.dca_var = _Var(True)
+        fake_dash.auto_loop_var = _Var(True)
+        fake_dash.trend_var = _Var(False)
+        fake_dash.webhook_var = _Var("")
+        fake_dash.bell_var = _Var(False)
+        fake_dash.api_key_var = _Var("k")
+        fake_dash.secret_key_var = _Var("s")
+        fake_dash.passphrase_var = _Var("p")
+        fake_dash.entries = {
+            k: MagicMock()
+            for k in (
+                "SYMBOL",
+                "PARTIAL_PCT",
+                "SL_STEPS",
+                "DCA_TOTAL_USDT",
+                "DCA_RATIOS",
+                "DCA_DROP_PCT",
+                "ENTRY_PRICE",
+                "SIZE_BASE",
+                "TREND_EMA_FAST",
+                "TREND_EMA_SLOW",
+                "TREND_RSI_PERIOD",
+                "TREND_RSI_MIN",
+                "TREND_RSI_MAX",
+                "TREND_VOL_RATIO",
+            )
+        }
+        fake_dash.vars = {
+            "SYMBOL": _Var("BTC-USDT"),
+            "DCA_TOTAL_USDT": _Var("1000"),
+            "DCA_RATIOS": _Var("50,50"),
+            "DCA_DROP_PCT": _Var("0.8"),
+            "ENTRY_PRICE": _Var(""),
+            "SIZE_BASE": _Var(""),
+            "SL_PCT": _Var("1.0"),
+            "PARTIAL_PCT": _Var("50.0"),
+            "SL_STEPS": _Var("1.0:0.25"),
+            "TRIGGER_PCT": _Var("4.0"),
+            "CALLBACK_PCT": _Var("0.8"),
+            "POLL_INTERVAL_SEC": _Var("1.0"),
+            "TREND_TIMEFRAME": _Var("15m"),
+            "TREND_EMA_FAST": _Var("9"),
+            "TREND_EMA_SLOW": _Var("21"),
+            "TREND_RSI_PERIOD": _Var("14"),
+            "TREND_RSI_MIN": _Var("35"),
+            "TREND_RSI_MAX": _Var("68"),
+            "TREND_HTF_BAR": _Var("1H"),
+            "TREND_VOL_RATIO": _Var("0.8"),
+        }
+
+        # dca_var=True -> auto_loop_check bật; dca_var=False -> auto_loop_check bị disable
+        gui.BotDashboard._sync_skill_fields(fake_dash)
+        fake_dash.auto_loop_check.configure.assert_called_with(state="normal")
+        fake_dash.dca_var = _Var(False)
+        gui.BotDashboard._sync_skill_fields(fake_dash)
+        fake_dash.auto_loop_check.configure.assert_called_with(state="disabled")
+
+        # _reset_buttons gọi _sync_skill_fields để khôi phục trạng thái điều khiển
+        fake_dash.dca_var = _Var(True)
+        gui.BotDashboard._reset_buttons(fake_dash)
+        fake_dash._sync_skill_fields.assert_called_once()
+
+        # Parse & Save khi Auto-loop BẬT rồi TẮT
+        cfg_on = fake_dash._parse_cfg()
+        self.assertIsNotNone(cfg_on)
+        assert cfg_on is not None
+        self.assertTrue(cfg_on.auto_loop)
+        gui.BotDashboard._save_skill_cfg(fake_dash)
+        self.assertEqual(mock_save_env.call_args.args[0]["AUTO_LOOP"], "1")
+
+        mock_save_env.reset_mock()
+        fake_dash.auto_loop_var = _Var(False)
+        cfg_off = fake_dash._parse_cfg()
+        self.assertIsNotNone(cfg_off)
+        assert cfg_off is not None
+        self.assertFalse(cfg_off.auto_loop)
+        gui.BotDashboard._save_skill_cfg(fake_dash)
+        self.assertEqual(mock_save_env.call_args.args[0]["AUTO_LOOP"], "0")
+
+    @patch("gui.StepTrailingSkill")
+    @patch("gui.TrendFilterSkill")
+    @patch("gui.DCAEntrySkill")
+    @patch("gui.MarketScannerSkill")
+    @patch("gui.OKXPriceFeed")
+    @patch("gui.OKXClient")
+    def test_gui_worker_auto_loop_on_loops_after_sell_and_cleans_feed_per_cycle(
+        self,
+        mock_client_cls: MagicMock,
+        mock_feed_cls: MagicMock,
+        mock_scanner_cls: MagicMock,
+        mock_dca_cls: MagicMock,
+        mock_trend_cls: MagicMock,
+        mock_step_cls: MagicMock,
+    ) -> None:
+        fake_dashboard = MagicMock()
+        fake_dashboard._closing = False
+        fake_dashboard._stop_event = threading.Event()
+        fake_dashboard._build_skill = gui.BotDashboard._build_skill.__get__(fake_dashboard, gui.BotDashboard)
+
+        # 1) Scanner + Auto-loop ON: chu kỳ 1 sl_filled -> chu kỳ 2 trailing_filled -> chu kỳ 3 dừng bằng stop_event
+        mock_feed_cls.return_value.start.return_value = True
+        mock_scanner_cls.return_value.name = "market_scanner"
+        mock_scanner_cls.return_value.run.side_effect = [
+            ScanResult("matched", "BTC-USDT", TrendSnapshot(50000.0, 50100.0, 49900.0, 55.0, True, "OK"), ticks=1),
+            ScanResult("matched", "ETH-USDT", TrendSnapshot(3000.0, 3010.0, 2990.0, 56.0, True, "OK"), ticks=1),
+            ScanResult("matched", "SOL-USDT", TrendSnapshot(150.0, 151.0, 149.0, 57.0, True, "OK"), ticks=1),
+        ]
+        mock_dca_cls.return_value.name = "dca_entry"
+        mock_dca_cls.return_value.run.return_value = DCAResult("completed", 2, 2, 1000.0, 0.02, 50000.0)
+        mock_step_cls.return_value.name = "step_trailing"
+
+        def _exit_cycle3(**_kw) -> str:
+            fake_dashboard._stop_event.set()
+            return "stopped"
+
+        mock_step_cls.return_value.run.side_effect = ["sl_filled", "trailing_filled", _exit_cycle3]
+
+        cfg_scanner = self._make_trailing_cfg(
+            entry_price=0.0,
+            size_base=0.0,
+            dca_enabled=True,
+            dca_total_usdt=1000.0,
+            scanner_enabled=True,
+            auto_loop=True,
+        )
+        gui.BotDashboard._run_worker(fake_dashboard, cfg_scanner)
+
+        self.assertEqual(mock_scanner_cls.return_value.validate.call_count, 1)
+        self.assertEqual(mock_scanner_cls.return_value.run.call_count, 3)
+        self.assertEqual(mock_step_cls.return_value.run.call_count, 3)
+        self.assertEqual(
+            [c.args[1] for c in mock_feed_cls.call_args_list],
+            ["BTC-USDT", "ETH-USDT", "SOL-USDT"],
+        )
+        self.assertEqual(mock_feed_cls.return_value.stop.call_count, 3)
+        mock_client_cls.return_value.close.assert_called_once()
+        fake_dashboard.after.assert_called_once_with(0, fake_dashboard._reset_buttons)
+
+        # 2) Trend filter + dca_res.status == "sl_filled" ở chu kỳ 1 -> bỏ qua exit skill, tự vòng sang chu kỳ 2
+        fake_dashboard.after.reset_mock()
+        fake_dashboard._stop_event = threading.Event()
+        mock_client_cls.reset_mock()
+        mock_feed_cls.reset_mock()
+        mock_scanner_cls.reset_mock()
+        mock_trend_cls.reset_mock()
+        mock_dca_cls.reset_mock()
+        mock_step_cls.reset_mock()
+
+        mock_feed_cls.return_value.start.return_value = False
+        mock_trend_cls.return_value.name = "trend_filter"
+        mock_trend_cls.return_value.run.return_value = TrendResult(
+            "passed", 1, TrendSnapshot(50000.0, 50100.0, 49900.0, 55.0, True, "OK")
+        )
+        mock_dca_cls.return_value.name = "dca_entry"
+        mock_dca_cls.return_value.run.side_effect = [
+            DCAResult("sl_filled", 1, 2, 500.0, 0.01, 50000.0),
+            DCAResult("completed", 2, 2, 1000.0, 0.02, 50000.0),
+        ]
+        mock_step_cls.return_value.name = "step_trailing"
+        mock_step_cls.return_value.run.side_effect = None
+        mock_step_cls.return_value.run.return_value = "trailing_filled"
+
+        cfg_trend = self._make_trailing_cfg(
+            entry_price=0.0,
+            size_base=0.0,
+            dca_enabled=True,
+            dca_total_usdt=1000.0,
+            trend_filter_enabled=True,
+            scanner_enabled=False,
+            auto_loop=True,
+        )
+        gui.BotDashboard._run_worker(fake_dashboard, cfg_trend, max_cycles=2)
+
+        self.assertEqual(mock_trend_cls.return_value.run.call_count, 2)
+        self.assertEqual(mock_dca_cls.return_value.run.call_count, 2)
+        # Chu kỳ 1 dca_res.status == "sl_filled" không gọi exit; chu kỳ 2 gọi exit 1 lần
+        self.assertEqual(mock_step_cls.return_value.run.call_count, 1)
+        self.assertEqual(mock_feed_cls.return_value.stop.call_count, 2)
+        mock_client_cls.return_value.close.assert_called_once()
+
+    @patch("gui.StepTrailingSkill")
+    @patch("gui.DCAEntrySkill")
+    @patch("gui.OKXPriceFeed")
+    @patch("gui.OKXClient")
+    def test_gui_worker_auto_loop_off_stops_cleanly_after_sell_and_resets_buttons(
+        self,
+        mock_client_cls: MagicMock,
+        mock_feed_cls: MagicMock,
+        mock_dca_cls: MagicMock,
+        mock_step_cls: MagicMock,
+    ) -> None:
+        mock_feed_cls.return_value.start.return_value = False
+        mock_dca_cls.return_value.name = "dca_entry"
+        mock_step_cls.return_value.name = "step_trailing"
+
+        for case, dca_status, exit_status in (
+            ("exit_sl", "completed", "sl_filled"),
+            ("exit_trailing", "completed", "trailing_filled"),
+            ("dca_sl", "sl_filled", None),
+        ):
+            with self.subTest(case=case):
+                mock_client_cls.reset_mock()
+                mock_feed_cls.reset_mock()
+                mock_dca_cls.return_value.run.reset_mock()
+                mock_step_cls.return_value.run.reset_mock()
+
+                fake_dashboard = MagicMock()
+                fake_dashboard._closing = False
+                fake_dashboard._stop_event = threading.Event()
+                fake_dashboard._build_skill = gui.BotDashboard._build_skill.__get__(
+                    fake_dashboard, gui.BotDashboard
+                )
+
+                mock_dca_cls.return_value.run.return_value = DCAResult(
+                    dca_status, 2, 2, 1000.0, 0.02, 50000.0
+                )
+                if exit_status is not None:
+                    mock_step_cls.return_value.run.return_value = exit_status
+
+                cfg = self._make_trailing_cfg(
+                    entry_price=0.0,
+                    size_base=0.0,
+                    dca_enabled=True,
+                    dca_total_usdt=1000.0,
+                    auto_loop=False,
+                )
+                gui.BotDashboard._run_worker(fake_dashboard, cfg)
+
+                mock_dca_cls.return_value.run.assert_called_once()
+                if exit_status is None:
+                    mock_step_cls.return_value.run.assert_not_called()
+                else:
+                    mock_step_cls.return_value.run.assert_called_once()
+                mock_feed_cls.return_value.stop.assert_called_once()
+                mock_client_cls.return_value.close.assert_called_once()
+                fake_dashboard.after.assert_called_once_with(0, fake_dashboard._reset_buttons)
+
+    @patch("gui.StepTrailingSkill")
+    @patch("gui.DCAEntrySkill")
+    @patch("gui.OKXPriceFeed")
+    @patch("gui.OKXClient")
+    def test_gui_worker_auto_loop_does_not_loop_on_manual_stop_or_non_sell_statuses(
+        self,
+        mock_client_cls: MagicMock,
+        mock_feed_cls: MagicMock,
+        mock_dca_cls: MagicMock,
+        mock_step_cls: MagicMock,
+    ) -> None:
+        mock_feed_cls.return_value.start.return_value = False
+        mock_dca_cls.return_value.name = "dca_entry"
+        mock_step_cls.return_value.name = "step_trailing"
+
+        # 1) dca_enabled=False dù auto_loop=True -> chạy 1 lần rồi dừng (cả sl_filled và trailing_filled)
+        for exit_status in ("sl_filled", "trailing_filled"):
+            with self.subTest(manual_exit=exit_status):
+                mock_client_cls.reset_mock()
+                mock_feed_cls.reset_mock()
+                mock_step_cls.return_value.run.reset_mock()
+                fake_dashboard = MagicMock()
+                fake_dashboard._closing = True
+                fake_dashboard._stop_event = threading.Event()
+                fake_dashboard._build_skill = gui.BotDashboard._build_skill.__get__(
+                    fake_dashboard, gui.BotDashboard
+                )
+                mock_step_cls.return_value.run.return_value = exit_status
+
+                gui.BotDashboard._run_worker(
+                    fake_dashboard,
+                    self._make_trailing_cfg(dca_enabled=False, auto_loop=True),
+                )
+                mock_step_cls.return_value.run.assert_called_once()
+                mock_feed_cls.return_value.stop.assert_called_once()
+                mock_client_cls.return_value.close.assert_called_once()
+
+        # 2) Các trạng thái dừng / lỗi / mơ hồ -> không auto-loop
+        for bad_exit in (
+            "stopped",
+            "sl_cancel_failed",
+            "trailing_failed",
+            "trailing_canceled",
+            "max_ticks_reached",
+        ):
+            with self.subTest(bad_exit=bad_exit):
+                mock_client_cls.reset_mock()
+                mock_feed_cls.reset_mock()
+                mock_dca_cls.return_value.run.reset_mock()
+                mock_step_cls.return_value.run.reset_mock()
+                fake_dashboard = MagicMock()
+                fake_dashboard._closing = True
+                fake_dashboard._stop_event = threading.Event()
+                fake_dashboard._build_skill = gui.BotDashboard._build_skill.__get__(
+                    fake_dashboard, gui.BotDashboard
+                )
+                mock_dca_cls.return_value.run.return_value = DCAResult("completed", 2, 2, 1000.0, 0.02, 50000.0)
+                mock_step_cls.return_value.run.return_value = bad_exit
+
+                gui.BotDashboard._run_worker(
+                    fake_dashboard,
+                    self._make_trailing_cfg(
+                        entry_price=0.0,
+                        size_base=0.0,
+                        dca_enabled=True,
+                        dca_total_usdt=1000.0,
+                        auto_loop=True,
+                    ),
+                )
+                mock_dca_cls.return_value.run.assert_called_once()
+                mock_step_cls.return_value.run.assert_called_once()
+                mock_feed_cls.return_value.stop.assert_called_once()
+                mock_client_cls.return_value.close.assert_called_once()
+
+        # 3) dca_res.status == "buy_failed" (0 fills) hoặc "sl_cancel_failed" -> không auto-loop
+        for bad_dca in ("buy_failed", "sl_cancel_failed"):
+            with self.subTest(bad_dca=bad_dca):
+                mock_client_cls.reset_mock()
+                mock_feed_cls.reset_mock()
+                mock_dca_cls.return_value.run.reset_mock()
+                mock_step_cls.return_value.run.reset_mock()
+                fake_dashboard = MagicMock()
+                fake_dashboard._closing = True
+                fake_dashboard._stop_event = threading.Event()
+                fake_dashboard._build_skill = gui.BotDashboard._build_skill.__get__(
+                    fake_dashboard, gui.BotDashboard
+                )
+                mock_dca_cls.return_value.run.return_value = DCAResult(bad_dca, 0, 2, 0.0, 0.0, 0.0)
+
+                gui.BotDashboard._run_worker(
+                    fake_dashboard,
+                    self._make_trailing_cfg(
+                        entry_price=0.0,
+                        size_base=0.0,
+                        dca_enabled=True,
+                        dca_total_usdt=1000.0,
+                        auto_loop=True,
+                    ),
+                )
+                mock_dca_cls.return_value.run.assert_called_once()
+                mock_step_cls.return_value.run.assert_not_called()
+                mock_feed_cls.return_value.stop.assert_called_once()
+                mock_client_cls.return_value.close.assert_called_once()
+
+        # 4) stop_event được bật ngay trước khi exit skill trả về sl_filled -> dừng ngay không lặp
+        mock_client_cls.reset_mock()
+        mock_feed_cls.reset_mock()
+        mock_dca_cls.return_value.run.reset_mock()
+        mock_step_cls.return_value.run.reset_mock()
+        fake_dashboard = MagicMock()
+        fake_dashboard._closing = True
+        fake_dashboard._stop_event = threading.Event()
+        fake_dashboard._build_skill = gui.BotDashboard._build_skill.__get__(fake_dashboard, gui.BotDashboard)
+        mock_dca_cls.return_value.run.return_value = DCAResult("completed", 2, 2, 1000.0, 0.02, 50000.0)
+
+        def _set_stop_and_fill(**_kw) -> str:
+            fake_dashboard._stop_event.set()
+            return "sl_filled"
+
+        mock_step_cls.return_value.run.side_effect = _set_stop_and_fill
+        gui.BotDashboard._run_worker(
+            fake_dashboard,
+            self._make_trailing_cfg(
+                entry_price=0.0,
+                size_base=0.0,
+                dca_enabled=True,
+                dca_total_usdt=1000.0,
+                auto_loop=True,
+            ),
+        )
+        mock_step_cls.return_value.run.assert_called_once()
+        mock_feed_cls.return_value.stop.assert_called_once()
+        mock_client_cls.return_value.close.assert_called_once()
 
 
 if __name__ == "__main__":
