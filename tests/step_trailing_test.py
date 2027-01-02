@@ -122,6 +122,23 @@ class TestStepTrailingSkill(unittest.TestCase):
         self.assertEqual(mock_notify.call_count, 2)
 
     @patch("skills.step_trailing.notify")
+    def test_returns_distinct_status_when_sl_canceled_or_order_failed(self, mock_notify: MagicMock) -> None:
+        for state in ("canceled", "order_failed"):
+            with self.subTest(state=state):
+                mock_notify.reset_mock()
+                client = MagicMock()
+                client.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "sl0", "sCode": "0"}]}
+                client.get_last_price.return_value = 49400.0
+                client.get_algo_order_state.return_value = state
+
+                with patch("skills.step_trailing.notify_algo_filled") as spy_filled:
+                    result = StepTrailingSkill(client, _make_cfg()).run()
+
+                self.assertEqual(result, f"sl_{state}")
+                spy_filled.assert_not_called()
+                self.assertEqual(mock_notify.call_count, 2)
+
+    @patch("skills.step_trailing.notify")
     def test_step_place_failure_attempts_fallback_and_alerts(self, mock_notify: MagicMock) -> None:
         client = MagicMock()
         client.place_stop_loss.side_effect = [

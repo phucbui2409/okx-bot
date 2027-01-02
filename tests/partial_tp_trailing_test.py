@@ -134,7 +134,8 @@ class TestPartialTPTrailingSkill(unittest.TestCase):
                 with patch("skills.partial_tp_trailing.notify_algo_filled", wraps=notify_algo_filled) as spy_filled:
                     result = PartialTPTrailingSkill(client, _make_cfg()).run()
 
-                self.assertEqual(result, "sl_filled")
+                expected_status = "sl_filled" if state == "effective" else f"sl_{state}"
+                self.assertEqual(result, expected_status)
                 client.get_algo_order_state.assert_called_once_with("sl1")
                 client.cancel_algo_order.assert_not_called()
                 client.place_market_sell.assert_not_called()
@@ -144,6 +145,8 @@ class TestPartialTPTrailingSkill(unittest.TestCase):
                     spy_filled.assert_called_once()
                     self.assertIsInstance(spy_filled.call_args.args[3], str)
                     self.assertEqual(spy_filled.call_args.args[3], "0.02")
+                else:
+                    spy_filled.assert_not_called()
 
     @patch("skills.partial_tp_trailing.notify")
     def test_stops_safely_if_cancel_sl_fails(self, mock_notify: MagicMock) -> None:
@@ -285,7 +288,7 @@ class TestPartialTPTrailingSkill(unittest.TestCase):
 
         result = PartialTPTrailingSkill(client, _make_cfg()).run()
 
-        self.assertEqual(result, "sl_filled")
+        self.assertEqual(result, "sl_canceled")
         client.get_algo_order_state.assert_called_once_with("sl1")
         self.assertEqual(mock_notify.call_count, 2)
 

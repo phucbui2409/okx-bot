@@ -396,7 +396,7 @@ class DCAEntrySkill:
                     except Exception as exc:
                         log.warning("Kiểm tra trạng thái SL tạm DCA lỗi tạm thời: %s", exc)
                         sl_state = ""
-                    if isinstance(sl_state, str) and sl_state in ("effective", "canceled", "order_failed"):
+                    if isinstance(sl_state, str) and sl_state == "effective":
                         res = _build_result(
                             "sl_filled",
                             filled_orders,
@@ -405,18 +405,26 @@ class DCAEntrySkill:
                             total_base_size,
                             fills,
                         )
-                        if sl_state == "effective":
-                            notify_algo_filled(
-                                self.client,
-                                cfg,
-                                temp_sl_algo_id,
-                                temp_sl_sz or _fmt_num(total_base_size),
-                                res.avg_entry_price,
-                                label=f"SL tạm DCA ({filled_orders}/{total_orders} nhịp)",
-                                notify_fn=notify,
-                                logger=log,
-                            )
-                            return res
+                        notify_algo_filled(
+                            self.client,
+                            cfg,
+                            temp_sl_algo_id,
+                            temp_sl_sz or _fmt_num(total_base_size),
+                            res.avg_entry_price,
+                            label=f"SL tạm DCA ({filled_orders}/{total_orders} nhịp)",
+                            notify_fn=notify,
+                            logger=log,
+                        )
+                        return res
+                    if isinstance(sl_state, str) and sl_state in ("canceled", "order_failed"):
+                        res = _build_result(
+                            f"sl_{sl_state}",
+                            filled_orders,
+                            total_orders,
+                            total_quote_spent,
+                            total_base_size,
+                            fills,
+                        )
                         msg = (
                             f"🛑 **[{cfg.symbol}]** Lệnh SL tạm DCA đã kết thúc (trạng thái={sl_state}, "
                             f"algoId={temp_sl_algo_id}) tại giá ~{_fmt_num(last_price)}! "

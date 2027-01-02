@@ -503,6 +503,24 @@ class TestDCAEntrySkill(unittest.TestCase):
         self.assertIn("đ**", final_msg)
         self.assertIn("đã trừ phí ~$0.49", final_msg)
 
+        # 3) SL tạm bị canceled / order_failed -> trả về sl_canceled / sl_order_failed (KHÔNG phải sl_filled)
+        for state in ("canceled", "order_failed"):
+            with self.subTest(state=state):
+                mock_notify.reset_mock()
+                client3 = MagicMock()
+                client3.get_last_price.side_effect = [50000.0, 49200.0]
+                client3.place_market_buy.return_value = {"code": "0", "data": [{"ordId": "b1", "sCode": "0"}]}
+                client3.place_stop_loss.return_value = {"code": "0", "data": [{"algoId": "temp_sl_end", "sCode": "0"}]}
+                client3.get_algo_order_state.return_value = state
+                with patch("skills.dca_entry.notify_algo_filled") as spy_filled:
+                    res_end = DCAEntrySkill(
+                        client3, _make_cfg(dca_ratios="50,50", dca_drop_pct=1.0, sl_pct=1.5)
+                    ).run()
+                self.assertEqual(res_end.status, f"sl_{state}")
+                self.assertEqual(res_end.filled_orders, 1)
+                spy_filled.assert_not_called()
+                self.assertEqual(mock_notify.call_count, 2)
+
     @patch("skills.dca_entry.notify")
     def test_temp_sl_skipped_when_temp_sl_price_gte_next_target_price(self, mock_notify: MagicMock) -> None:
         # 1) DCA_DROP_PCT (1.5%) >= SL_PCT (1.0%) -> temp_sl (49500) >= next_target (49250) -> skip SL tạm

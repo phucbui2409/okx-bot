@@ -257,7 +257,7 @@ class StepTrailingSkill:
                         log.info(msg)
                         notify(cfg.discord_webhook_url, msg, bell_enabled=cfg.bell_enabled)
                         self._clear_state()
-                        return "sl_filled"
+                        return f"sl_{state}"
 
                 if trigger_price is not None and last_price >= trigger_price:
                     log.info(

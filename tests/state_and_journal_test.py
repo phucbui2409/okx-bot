@@ -136,7 +136,7 @@ class TestStatePersistence(unittest.TestCase):
                     c.get_last_price.return_value = 49400.0
                     c.get_algo_order_state.return_value = end_case
                     status = StepTrailingSkill(c, _make_cfg()).run()
-                    self.assertEqual(status, "sl_filled")
+                    self.assertEqual(status, f"sl_{end_case}")
                 mock_save.assert_called_once()
                 mock_clear.assert_called_once()
 
